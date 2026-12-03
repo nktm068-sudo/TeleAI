@@ -115,7 +115,6 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
 
 
 async def fetch_weather_by_city(city_name: str) -> str | None:
-async def fetch_weather_by_city(city_name: str) -> str | None:
     """Ищет координаты любого города по названию и возвращает его актуальную погоду."""
     # Прямой быстрый канал для Кемерово
     if "кемеров" in city_name.lower() or "kemerovo" in city_name.lower():
