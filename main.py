@@ -354,6 +354,67 @@ async def handle_photo(message: types.Message):
 
     except Exception as e:
         await message.answer(f"Произошла ошибка при обработке картинки:\n{e}")
+@dp.message(F.voice | F.audio)
+async def handle_voice(message: types.Message):
+    """Распознаёт голосовые сообщения в текст и отвечает на них."""
+    user_id = message.from_user.id
+
+    allowed, wait_minutes = can_user_send_message(user_id)
+    if not allowed:
+        await message.answer(
+            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
+            f"Попробуй снова примерно через {wait_minutes} мин."
+        )
+        return
+
+    if user_id not in user_histories:
+        user_histories[user_id] = []
+
+    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+
+    try:
+        # Скачиваем голосовое или аудиофайл в буфер памяти
+        media = message.voice or message.audio
+        buffer = io.BytesIO()
+        await bot.download(media, destination=buffer)
+        buffer.seek(0)
+        buffer.name = "voice.ogg" if message.voice else (message.audio.file_name or "audio.mp3")
+
+        # 1. Переводим голос в текст
+        transcription = await client.audio.transcriptions.create(
+            file=buffer,
+            model=AUDIO_MODEL_NAME,
+            language="ru"
+        )
+        recognized_text = transcription.text.strip()
+
+        if not recognized_text:
+            await message.answer("Не удалось разобрать слова в голосовом сообщении. Попробуй записать ещё раз.")
+            return
+
+        # 2. Отправляем распознанный текст в основную модель с твоими настройками
+        cfg = get_user_config(user_id)
+        selected_text_model = AVAILABLE_TEXT_MODELS[cfg["model_key"]][1]
+        system_prompt = build_system_prompt(user_id)
+
+        user_histories[user_id].append({"role": "user", "content": recognized_text})
+        messages_payload = [system_prompt] + user_histories[user_id][-12:]
+
+        response = await client.chat.completions.create(
+            model=selected_text_model,
+            messages=messages_payload,
+            temperature=0.7,
+            max_tokens=2048
+        )
+
+        reply_text = response.choices[0].message.content
+        user_histories[user_id].append({"role": "assistant", "content": reply_text})
+
+        for i in range(0, len(reply_text), 4000):
+            await message.answer(reply_text[i:i + 4000])
+
+    except Exception as e:
+        await message.answer(f"Произошла ошибка при обработке голосового сообщения:\n{e}")
 
 
 @dp.message(F.text)
