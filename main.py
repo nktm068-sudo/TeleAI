@@ -2,6 +2,7 @@ import asyncio
 import base64
 import io
 import os
+from urllib.parse import quote
 import re
 import time
 from collections import deque
@@ -114,9 +115,15 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
 
 
 async def fetch_weather_by_city(city_name: str) -> str | None:
+async def fetch_weather_by_city(city_name: str) -> str | None:
     """Ищет координаты любого города по названию и возвращает его актуальную погоду."""
+    # Прямой быстрый канал для Кемерово
+    if "кемеров" in city_name.lower() or "kemerovo" in city_name.lower():
+        return await fetch_weather_by_coords(55.3547, 86.0861, place_label="Кемерово, Россия")
+
+    encoded_city = quote(city_name)
     geo_url = fix_url(
-        f"https : // geocoding-api . open-meteo . com / v1 / search?name={city_name}&count=1&language=ru&format=json"
+        f"https : // geocoding-api . open-meteo . com / v1 / search?name={encoded_city}&count=1&language=ru&format=json"
     )
     try:
         async with aiohttp.ClientSession() as session:
@@ -136,6 +143,7 @@ async def fetch_weather_by_city(city_name: str) -> str | None:
                 return await fetch_weather_by_coords(lat, lon, place_label=label)
     except Exception:
         return None
+
 
 
 def extract_city_from_weather_query(text: str) -> str | None:
