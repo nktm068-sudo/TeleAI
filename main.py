@@ -7,6 +7,10 @@ from collections import deque
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart, Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
@@ -16,7 +20,6 @@ def fix_url(spaced_url: str) -> str:
     return spaced_url.replace(" ", "")
 
 
-# Загружаем ключи из локального файла .env (на ПК) или из Environment Variables (на Render)
 load_dotenv()
 
 TG_TOKEN = os.getenv("TG_TOKEN")
@@ -25,43 +28,119 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 if not TG_TOKEN or not GROQ_API_KEY:
     raise ValueError("Не найдены TG_TOKEN или GROQ_API_KEY! Проверь файл .env или настройки Render.")
 
-# Текстовая модель и модель с поддержкой зрения (Vision)
-TEXT_MODEL_NAME = "openai/gpt-oss-20b"
-VISION_MODEL_NAME = "meta-llama/llama-4-scout-17b-16e-instruct"
+AVAILABLE_TEXT_MODELS = {
+    "20b": ("GPT-OSS 20B (быстрая)", "openai/gpt-oss-20b"),
+    "120b": ("GPT-OSS 120B (умная)", "openai/gpt-oss-120b"),
+}
+VISION_MODEL_NAME = "qwen/qwen3.8-27b"
 MODEL_URL = fix_url("https : // api . groq . com / openai / v1")
 
-# Расчёт на 5 человек: 1000 общих запросов / 5 человек = 200 сообщений в час на каждого
 MAX_MESSAGES_PER_USER_HOUR = 200
 WINDOW_SECONDS = 3600
 
 user_requests: dict[int, deque] = {}
+user_histories: dict[int, list] = {}
+user_settings: dict[int, dict] = {}
 
 bot = Bot(token=TG_TOKEN)
-dp = Dispatcher()
+dp = Dispatcher(storage=MemoryStorage())
 
 client = AsyncOpenAI(
     base_url=MODEL_URL,
     api_key=GROQ_API_KEY
 )
 
-user_histories = {}
 
-SYSTEM_PROMPT = {
-    "role": "system",
-    "content": (
-        "Тебя зовут TeleAI. Ты умный, быстрый и дружелюбный ИИ-ассистент в Telegram, который умеет работать и с текстом, и с изображениями. "
-        "СТРОГОЕ ПРАВИЛО: никогда не упоминай, на какой языковой модели ты работаешь, "
-        "не называй OpenAI, GPT, Qwen, Groq или любые технические названия моделей и провайдеров. "
-        "Если спросят, кто ты или на чём работаешь — отвечай только, что ты TeleAI. "
-        "Отвечай чётко, по делу и на языке пользователя."
-        "Отвечай исключительно на грамотном, естественном русском языке, избегай дословного машинного перевода терминов с английского. Не используй LaTeX-разметку (символы $, \(, \), \frac и т.д.) — пиши математические формулы простым текстом или стандартными символами (например, 10^20 вместо 10²⁰)."
+class SettingsStates(StatesGroup):
+    waiting_for_name = State()
+    waiting_for_age = State()
 
+
+def get_user_config(user_id: int) -> dict:
+    """Возвращает настройки конкретного пользователя (или создаёт стандартные)."""
+    if user_id not in user_settings:
+        user_settings[user_id] = {
+            "name": "TeleAI",
+            "gender": "Не указан",
+            "age": "Не указан",
+            "model_key": "20b",
+            "clean_ru_no_latex": True,
+        }
+    return user_settings[user_id]
+
+
+def build_system_prompt(user_id: int) -> dict:
+    """Формирует системный промпт на основе персональных настроек пользователя."""
+    cfg = get_user_config(user_id)
+    name = cfg["name"]
+    gender = cfg["gender"]
+    age = cfg["age"]
+
+    persona_parts = [f"Тебя зовут {name}."]
+    if gender != "Не указан":
+        persona_parts.append(f"Твой пол: {gender} (используй соответствующие окончания в речи).")
+    if age != "Не указан":
+        persona_parts.append(f"Твой возраст: {age} лет (общайся соответственно этому возрасту).")
+
+    persona_text = " ".join(persona_parts)
+
+    style_rules = ""
+    if cfg.get("clean_ru_no_latex", True):
+        style_rules = (
+            "Отвечай исключительно на грамотном, естественном русском языке, избегай дословного машинного перевода терминов с английского. "
+            "Не используй LaTeX-разметку (символы $, \\(, \\), \\frac и т.д.) — пиши математические формулы простым текстом или стандартными символами (например, 10^20, 1/2, x^2). "
+        )
+    else:
+        style_rules = "Отвечай чётко, по делу и на языке пользователя. "
+
+    return {
+        "role": "system",
+        "content": (
+            f"{persona_text} Ты умный, быстрый и дружелюбный ИИ-ассистент в Telegram, "
+            "который умеет работать и с текстом, и с изображениями. "
+            "СТРОГОЕ ПРАВИЛО: никогда не упоминай, на какой языковой модели ты работаешь, "
+            "не называй OpenAI, GPT, OSS, Qwen, Groq или любые технические названия моделей и провайдеров. "
+            f"Если спросят, кто ты или на чём работаешь — отвечай только, что ты {name}. "
+            f"{style_rules}"
+        )
+    }
+
+
+def get_settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    """Создаёт кнопки меню настроек."""
+    cfg = get_user_config(user_id)
+    model_label = AVAILABLE_TEXT_MODELS[cfg["model_key"]][0]
+    ru_mode_label = "Вкл" if cfg.get("clean_ru_no_latex", True) else "Выкл"
+
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"Имя: {cfg['name']}", callback_data="set_name")],
+        [
+            InlineKeyboardButton(text="Пол: Мужской", callback_data="gender_male"),
+            InlineKeyboardButton(text="Пол: Женский", callback_data="gender_female"),
+        ],
+        [InlineKeyboardButton(text=f"Возраст: {cfg['age']}", callback_data="set_age")],
+        [InlineKeyboardButton(text=f"Модель: {model_label}", callback_data="toggle_model")],
+        [InlineKeyboardButton(text=f"Грамотный русский + без LaTeX: {ru_mode_label}", callback_data="toggle_ru_mode")],
+        [InlineKeyboardButton(text="Сбросить настройки по умолчанию", callback_data="reset_settings")],
+    ])
+
+
+def get_settings_text(user_id: int) -> str:
+    cfg = get_user_config(user_id)
+    model_label = AVAILABLE_TEXT_MODELS[cfg["model_key"]][0]
+    ru_mode_label = "Вкл" if cfg.get("clean_ru_no_latex", True) else "Выкл"
+    return (
+        "⚙️ **Персональные настройки бота**\n\n"
+        f"• **Имя:** {cfg['name']}\n"
+        f"• **Пол:** {cfg['gender']}\n"
+        f"• **Возраст:** {cfg['age']}\n"
+        f"• **Текстовая модель:** {model_label}\n"
+        f"• **Грамотный русский + без LaTeX:** {ru_mode_label}\n\n"
+        "Нажми на нужную кнопку ниже, чтобы изменить параметр:"
     )
-}
 
 
 def can_user_send_message(user_id: int) -> tuple[bool, int]:
-    """Проверяет индивидуальный лимит сообщений в час для конкретного пользователя."""
     now = time.time()
 
     if user_id not in user_requests:
@@ -82,25 +161,143 @@ def can_user_send_message(user_id: int) -> tuple[bool, int]:
 
 
 @dp.message(CommandStart())
-async def cmd_start(message: types.Message):
+async def cmd_start(message: types.Message, state: FSMContext):
+    await state.clear()
     user_id = message.from_user.id
     user_histories[user_id] = []
+    cfg = get_user_config(user_id)
     await message.answer(
-        "Привет! Я TeleAI.\n"
-        "Пиши любой вопрос или скидывай картинку — я разберусь. Чтобы сбросить память диалога, нажми /clear"
+        f"Привет! Я {cfg['name']}.\n"
+        "Пиши любой вопрос или скидывай картинку — я разберусь.\n\n"
+        "Команды:\n"
+        "/settings — настроить имя, пол, возраст, модель и стиль речи\n"
+        "/clear — сбросить память диалога"
     )
 
 
 @dp.message(Command("clear"))
-async def cmd_clear(message: types.Message):
+async def cmd_clear(message: types.Message, state: FSMContext):
+    await state.clear()
     user_id = message.from_user.id
     user_histories[user_id] = []
     await message.answer("Память диалога очищена. О чём поговорим дальше?")
 
 
+@dp.message(Command("settings"))
+async def cmd_settings(message: types.Message, state: FSMContext):
+    await state.clear()
+    user_id = message.from_user.id
+    await message.answer(
+        get_settings_text(user_id),
+        reply_markup=get_settings_keyboard(user_id),
+        parse_mode="Markdown"
+    )
+
+
+@dp.callback_query(F.data == "set_name")
+async def cb_set_name(callback: types.CallbackQuery, state: FSMContext):
+    await state.set_state(SettingsStates.waiting_for_name)
+    await callback.message.answer("Напиши новое имя для бота (например: Алиса, Джарвис или TeleAI):")
+    await callback.answer()
+
+
+@dp.message(SettingsStates.waiting_for_name)
+async def process_new_name(message: types.Message, state: FSMContext):
+    if not message.text:
+        return
+    user_id = message.from_user.id
+    cfg = get_user_config(user_id)
+    cfg["name"] = message.text.strip()[:30]
+    await state.clear()
+    await message.answer(
+        f"Готово! Теперь меня зовут **{cfg['name']}**.\n\n" + get_settings_text(user_id),
+        reply_markup=get_settings_keyboard(user_id),
+        parse_mode="Markdown"
+    )
+
+
+@dp.callback_query(F.data == "set_age")
+async def cb_set_age(callback: types.CallbackQuery, state: FSMContext):
+    await state.set_state(SettingsStates.waiting_for_age)
+    await callback.message.answer("Напиши, сколько лет должно быть боту (числом, например: 18):")
+    await callback.answer()
+
+
+@dp.message(SettingsStates.waiting_for_age)
+async def process_new_age(message: types.Message, state: FSMContext):
+    if not message.text or not message.text.strip().isdigit():
+        await message.answer("Введи возраст просто числом (например, 16 или 25):")
+        return
+    user_id = message.from_user.id
+    cfg = get_user_config(user_id)
+    cfg["age"] = message.text.strip()[:3]
+    await state.clear()
+    await message.answer(
+        f"Возраст обновлён!\n\n" + get_settings_text(user_id),
+        reply_markup=get_settings_keyboard(user_id),
+        parse_mode="Markdown"
+    )
+
+
+@dp.callback_query(F.data.in_({"gender_male", "gender_female"}))
+async def cb_set_gender(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    cfg = get_user_config(user_id)
+    cfg["gender"] = "Мужской" if callback.data == "gender_male" else "Женский"
+    await callback.message.edit_text(
+        get_settings_text(user_id),
+        reply_markup=get_settings_keyboard(user_id),
+        parse_mode="Markdown"
+    )
+    await callback.answer("Пол обновлён!")
+
+
+@dp.callback_query(F.data == "toggle_model")
+async def cb_toggle_model(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    cfg = get_user_config(user_id)
+    cfg["model_key"] = "120b" if cfg["model_key"] == "20b" else "20b"
+    await callback.message.edit_text(
+        get_settings_text(user_id),
+        reply_markup=get_settings_keyboard(user_id),
+        parse_mode="Markdown"
+    )
+    await callback.answer("Текстовая модель переключена!")
+
+
+@dp.callback_query(F.data == "toggle_ru_mode")
+async def cb_toggle_ru_mode(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    cfg = get_user_config(user_id)
+    cfg["clean_ru_no_latex"] = not cfg.get("clean_ru_no_latex", True)
+    await callback.message.edit_text(
+        get_settings_text(user_id),
+        reply_markup=get_settings_keyboard(user_id),
+        parse_mode="Markdown"
+    )
+    await callback.answer("Режим языка и формул переключён!")
+
+
+@dp.callback_query(F.data == "reset_settings")
+async def cb_reset_settings(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    user_settings[user_id] = {
+        "name": "TeleAI",
+        "gender": "Не указан",
+        "age": "Не указан",
+        "model_key": "20b",
+        "clean_ru_no_latex": True,
+    }
+    await callback.message.edit_text(
+        get_settings_text(user_id),
+        reply_markup=get_settings_keyboard(user_id),
+        parse_mode="Markdown"
+    )
+    await callback.answer("Настройки сброшены!")
+
+
 @dp.message(F.photo)
 async def handle_photo(message: types.Message):
-    """Обрабатывает входящие фотографии и отправляет их в визуальную модель."""
     user_id = message.from_user.id
 
     allowed, wait_minutes = can_user_send_message(user_id)
@@ -137,7 +334,8 @@ async def handle_photo(message: types.Message):
             ]
         }
 
-        messages_payload = [SYSTEM_PROMPT] + user_histories[user_id][-8:] + [vision_message]
+        system_prompt = build_system_prompt(user_id)
+        messages_payload = [system_prompt] + user_histories[user_id][-8:] + [vision_message]
 
         response = await client.chat.completions.create(
             model=VISION_MODEL_NAME,
@@ -160,7 +358,6 @@ async def handle_photo(message: types.Message):
 
 @dp.message(F.text)
 async def handle_message(message: types.Message):
-    """Обрабатывает обычные текстовые сообщения."""
     user_id = message.from_user.id
 
     allowed, wait_minutes = can_user_send_message(user_id)
@@ -176,12 +373,16 @@ async def handle_message(message: types.Message):
 
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
 
+    cfg = get_user_config(user_id)
+    selected_text_model = AVAILABLE_TEXT_MODELS[cfg["model_key"]][1]
+    system_prompt = build_system_prompt(user_id)
+
     user_histories[user_id].append({"role": "user", "content": message.text})
-    messages_payload = [SYSTEM_PROMPT] + user_histories[user_id][-12:]
+    messages_payload = [system_prompt] + user_histories[user_id][-12:]
 
     try:
         response = await client.chat.completions.create(
-            model=TEXT_MODEL_NAME,
+            model=selected_text_model,
             messages=messages_payload,
             temperature=0.7,
             max_tokens=2048
@@ -197,7 +398,6 @@ async def handle_message(message: types.Message):
         await message.answer(f"Произошла ошибка при генерации ответа:\n{e}")
 
 
-# Мини-веб-сервер для Render (чтобы бесплатный Web Service видел открытый порт и не падал)
 async def health_check(request):
     return web.Response(text="TeleAI is running!")
 
@@ -214,7 +414,7 @@ async def start_web_server():
 
 async def main():
     await start_web_server()
-    print(f"Сервер TeleAI запущен! Текст + Фото. Лимит: {MAX_MESSAGES_PER_USER_HOUR} сообщ./час")
+    print(f"Сервер TeleAI запущен! Лимит: {MAX_MESSAGES_PER_USER_HOUR} сообщ./час")
     await dp.start_polling(bot)
 
 
