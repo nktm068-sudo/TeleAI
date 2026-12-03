@@ -27,7 +27,7 @@ if not TG_TOKEN or not GROQ_API_KEY:
 
 # Текстовая модель и модель с поддержкой зрения (Vision)
 TEXT_MODEL_NAME = "openai/gpt-oss-20b"
-VISION_MODEL_NAME = "qwen/qwen3.8-27b"
+VISION_MODEL_NAME = "meta-llama/llama-4-scout-17b-16e-instruct"
 MODEL_URL = fix_url("https : // api . groq . com / openai / v1")
 
 # Расчёт на 5 человек: 1000 общих запросов / 5 человек = 200 сообщений в час на каждого
