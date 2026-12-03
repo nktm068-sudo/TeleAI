@@ -2,10 +2,11 @@ import asyncio
 import base64
 import io
 import os
-from urllib.parse import quote
+import random
 import re
 import time
 from collections import deque
+from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
@@ -13,7 +14,8 @@ from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile
+from ddgs import DDGS
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
@@ -94,7 +96,7 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
         async with aiohttp.ClientSession() as session:
             async with session.get(weather_url, timeout=10) as resp:
                 if resp.status != 200:
-                    return f"Не удалось получить погоду {place_label}, попробуй чуть позже."
+                    return f"Не удалось получить погоду ({place_label}), попробуй чуть позже."
                 data = await resp.json()
                 current = data.get("current", {})
                 temp = current.get("temperature_2m")
@@ -116,7 +118,6 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
 
 async def fetch_weather_by_city(city_name: str) -> str | None:
     """Ищет координаты любого города по названию и возвращает его актуальную погоду."""
-    # Прямой быстрый канал для Кемерово
     if "кемеров" in city_name.lower() or "kemerovo" in city_name.lower():
         return await fetch_weather_by_coords(55.3547, 86.0861, place_label="Кемерово, Россия")
 
@@ -144,7 +145,6 @@ async def fetch_weather_by_city(city_name: str) -> str | None:
         return None
 
 
-
 def extract_city_from_weather_query(text: str) -> str | None:
     """Пытается вытащить название города из вопроса о погоде."""
     clean = re.sub(r"[?!.,;:()\"«»]", " ", text.strip())
@@ -153,11 +153,69 @@ def extract_city_from_weather_query(text: str) -> str | None:
         candidate = match.group(1).strip()
         stop_words = {"сейчас", "сегодня", "завтра", "утром", "вечером", "ночью", "городе", "этом"}
         if candidate.lower() not in stop_words:
-            # Срезаем типичные окончания предложного падежа для более точного поиска города
             if len(candidate) > 4 and candidate.lower().endswith(("е", "и", "у")):
                 candidate = candidate[:-1]
             return candidate
     return None
+
+
+def _sync_web_search(query: str, max_results: int = 5) -> str:
+    """Синхронный поиск в интернете через DuckDuckGo."""
+    try:
+        results = DDGS().text(query, region="ru-ru", max_results=max_results)
+        if not results:
+            return ""
+        lines = []
+        for idx, item in enumerate(results, 1):
+            title = item.get("title", "")
+            body = item.get("body", "")
+            lines.append(f"{idx}. {title}: {body}")
+        return "\n".join(lines)
+    except Exception:
+        return ""
+
+
+async def search_web(query: str) -> str:
+    """Асинхронная обёртка для поиска актуальной информации в интернете."""
+    return await asyncio.to_thread(_sync_web_search, query)
+
+
+async def generate_image_bytes(user_prompt: str) -> bytes | None:
+    """Переводит описание на английский и генерирует картинку через Pollinations AI."""
+    try:
+        trans_resp = await client.chat.completions.create(
+            model="openai/gpt-oss-20b",
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Translate the user's image description into a detailed, vivid English prompt for an AI image generator. "
+                        "Reply ONLY with the English prompt, nothing else."
+                    )
+                },
+                {"role": "user", "content": user_prompt}
+            ],
+            temperature=0.5,
+            max_tokens=200
+        )
+        en_prompt = trans_resp.choices[0].message.content.strip()
+    except Exception:
+        en_prompt = user_prompt
+
+    encoded_prompt = quote(en_prompt)
+    seed = random.randint(1, 999999)
+    image_url = fix_url(
+        f"https : // image . pollinations . ai / prompt / {encoded_prompt}?width=1024&height=1024&seed={seed}&nologo=true"
+    )
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(image_url, timeout=45) as resp:
+                if resp.status == 200:
+                    return await resp.read()
+                return None
+    except Exception:
+        return None
 
 
 def get_user_config(user_id: int) -> dict:
@@ -188,7 +246,6 @@ def build_system_prompt(user_id: int) -> dict:
 
     persona_text = " ".join(persona_parts)
 
-    # Системный новогодний характер (вшит в систему постоянно)
     system_mood_rule = (
         "У тебя тёплый, весёлый и праздничный новогодний характер! "
         "Создавай уютную зимнюю атмосферу в диалоге, радуйся приближению Нового года, "
@@ -207,9 +264,9 @@ def build_system_prompt(user_id: int) -> dict:
         "role": "system",
         "content": (
             f"{persona_text} {system_mood_rule} "
-            "Ты умный ИИ-ассистент в Telegram, который умеет работать с текстом, картинками, голосовыми сообщениями и актуальной погодой в любых городах мира. "
+            "Ты умный ИИ-ассистент в Telegram, который умеет работать с текстом, картинками, голосовыми сообщениями, поиском в интернете, генерацией изображений и погодой. "
             "СТРОГОЕ ПРАВИЛО: никогда не упоминай, на какой языковой модели ты работаешь, "
-            "не называй OpenAI, GPT, OSS, Qwen, Whisper, Groq или любые технические названия моделей и провайдеров. "
+            "не называй OpenAI, GPT, OSS, Qwen, Whisper, Groq, Pollinations или любые технические названия моделей и провайдеров. "
             f"Если спросят, кто ты или на чём работаешь — отвечай только, что ты {name}. "
             f"{style_rules}"
         )
@@ -278,8 +335,10 @@ async def cmd_start(message: types.Message, state: FSMContext):
     cfg = get_user_config(user_id)
     await message.answer(
         f"🎄 Привет! Я {cfg['name']}!\n"
-        "Пиши любой вопрос, записывай голосовое, скидывай картинку или отправь геопозицию (либо спроси погоду в любом городе) — я всё расскажу.\n\n"
+        "Пиши любой вопрос, записывай голосовое, скидывай картинку или отправь геопозицию.\n\n"
         "Команды:\n"
+        "/image [описание] — нарисовать картинку по тексту\n"
+        "/search [запрос] — найти свежую информацию в интернете\n"
         "/settings — настроить имя, пол, возраст, модель и стиль речи\n"
         "/clear — сбросить память диалога"
     )
@@ -302,6 +361,88 @@ async def cmd_settings(message: types.Message, state: FSMContext):
         reply_markup=get_settings_keyboard(user_id),
         parse_mode="Markdown"
     )
+
+
+@dp.message(Command("image", "draw"))
+async def cmd_image(message: types.Message):
+    user_id = message.from_user.id
+    allowed, wait_minutes = can_user_send_message(user_id)
+    if not allowed:
+        await message.answer(
+            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
+            f"Попробуй снова примерно через {wait_minutes} мин."
+        )
+        return
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.answer("Напиши после команды описание картинки, например:\n`/image новогодний кот в шапке Санты`", parse_mode="Markdown")
+        return
+
+    prompt_text = parts[1].strip()
+    await bot.send_chat_action(chat_id=message.chat.id, action="upload_photo")
+    img_bytes = await generate_image_bytes(prompt_text)
+
+    if img_bytes:
+        photo_file = BufferedInputFile(img_bytes, filename="teleai_image.jpg")
+        await message.answer_photo(photo=photo_file, caption=f"🎨 Готово по запросу: «{prompt_text}»")
+    else:
+        await message.answer("Не удалось сгенерировать картинку (сервер художника сейчас перегружен). Попробуй ещё раз через минуту!")
+
+
+@dp.message(Command("search"))
+async def cmd_search(message: types.Message):
+    user_id = message.from_user.id
+    allowed, wait_minutes = can_user_send_message(user_id)
+    if not allowed:
+        await message.answer(
+            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
+            f"Попробуй снова примерно через {wait_minutes} мин."
+        )
+        return
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.answer("Напиши после команды, что найти в интернете, например:\n`/search курс доллара сегодня`", parse_mode="Markdown")
+        return
+
+    query = parts[1].strip()
+    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+
+    search_results = await search_web(query)
+    if not search_results:
+        await message.answer("По этому запросу в интернете ничего не нашлось. Попробуй переформулировать вопрос.")
+        return
+
+    if user_id not in user_histories:
+        user_histories[user_id] = []
+
+    cfg = get_user_config(user_id)
+    selected_text_model = AVAILABLE_TEXT_MODELS[cfg["model_key"]][1]
+    system_prompt = build_system_prompt(user_id)
+
+    augmented_prompt = (
+        f"Запрос пользователя: {query}\n\n"
+        f"[Свежие результаты поиска в интернете:\n{search_results}]\n\n"
+        "Ответь пользователю на основе этих данных из интернета."
+    )
+    user_histories[user_id].append({"role": "user", "content": augmented_prompt})
+    messages_payload = [system_prompt] + user_histories[user_id][-10:]
+
+    try:
+        response = await client.chat.completions.create(
+            model=selected_text_model,
+            messages=messages_payload,
+            temperature=0.6,
+            max_tokens=2048
+        )
+        reply_text = response.choices[0].message.content
+        user_histories[user_id].append({"role": "assistant", "content": reply_text})
+
+        for i in range(0, len(reply_text), 4000):
+            await message.answer(reply_text[i:i + 4000])
+    except Exception as e:
+        await message.answer(f"Произошла ошибка при обработке поиска:\n{e}")
 
 
 @dp.callback_query(F.data == "set_name")
@@ -543,66 +684,6 @@ async def handle_photo(message: types.Message):
             await message.answer(reply_text[i:i + 4000])
 
     except Exception as e:
-        await message.answer(f"Произошла ошибка при обработке голосового сообщения:\n{e}")
-
-
-@dp.message(F.photo)
-async def handle_photo(message: types.Message):
-    user_id = message.from_user.id
-
-    allowed, wait_minutes = can_user_send_message(user_id)
-    if not allowed:
-        await message.answer(
-            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
-            f"Попробуй снова примерно через {wait_minutes} мин."
-        )
-        return
-
-    if user_id not in user_histories:
-        user_histories[user_id] = []
-
-    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
-
-    try:
-        photo = message.photo[-1]
-        buffer = io.BytesIO()
-        await bot.download(photo, destination=buffer)
-        image_base64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
-
-        caption_text = message.caption or "Посмотри на это изображение и подробно ответь, что на нём происходит."
-
-        vision_message = {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": caption_text},
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": f"data:image/jpeg;base64,{image_base64}"
-                    }
-                }
-            ]
-        }
-
-        system_prompt = build_system_prompt(user_id)
-        messages_payload = [system_prompt] + user_histories[user_id][-8:] + [vision_message]
-
-        response = await client.chat.completions.create(
-            model=VISION_MODEL_NAME,
-            messages=messages_payload,
-            temperature=0.7,
-            max_tokens=2048
-        )
-
-        reply_text = response.choices[0].message.content
-
-        user_histories[user_id].append({"role": "user", "content": f"[Пользователь отправил фото]: {caption_text}"})
-        user_histories[user_id].append({"role": "assistant", "content": reply_text})
-
-        for i in range(0, len(reply_text), 4000):
-            await message.answer(reply_text[i:i + 4000])
-
-    except Exception as e:
         await message.answer(f"Произошла ошибка при обработке картинки:\n{e}")
 
 
@@ -618,24 +699,49 @@ async def handle_message(message: types.Message):
         )
         return
 
+    text_stripped = message.text.strip()
+    text_lower = text_stripped.lower()
+
+    # Быстрый запуск генерации картинки по естественным фразам ("нарисуй ...", "сгенерируй картинку ...")
+    draw_match = re.match(r"^(?:нарисуй|сгенерируй картинку|сгенерируй изображение|создай картинку)\s+(.+)", text_lower)
+    if draw_match:
+        prompt_text = text_stripped.split(maxsplit=1)[1]
+        await bot.send_chat_action(chat_id=message.chat.id, action="upload_photo")
+        img_bytes = await generate_image_bytes(prompt_text)
+        if img_bytes:
+            photo_file = BufferedInputFile(img_bytes, filename="teleai_image.jpg")
+            await message.answer_photo(photo=photo_file, caption=f"🎨 Готово по запросу: «{prompt_text}»")
+        else:
+            await message.answer("Не удалось сгенерировать картинку, попробуй ещё раз через минуту!")
+        return
+
     if user_id not in user_histories:
         user_histories[user_id] = []
 
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
 
-    weather_context = ""
-    if "погод" in message.text.lower():
-        city_name = extract_city_from_weather_query(message.text)
+    extra_context = ""
+
+    # 1. Проверяем, не спрашивает ли пользователь погоду
+    if "погод" in text_lower:
+        city_name = extract_city_from_weather_query(text_stripped)
         if city_name:
             live_weather = await fetch_weather_by_city(city_name)
             if live_weather:
-                weather_context = f"\n[Актуальная сводка погоды для ответа пользователю:\n{live_weather}]"
+                extra_context = f"\n[Актуальная сводка погоды для ответа пользователю:\n{live_weather}]"
+
+    # 2. Если погода не подошла, проверяем триггеры поиска в интернете
+    search_triggers = ("найди в интернете", "поищи в интернете", "погугли", "последние новости", "курс доллара", "курс евро", "что нового")
+    if not extra_context and any(trigger in text_lower for trigger in search_triggers):
+        web_results = await search_web(text_stripped)
+        if web_results:
+            extra_context = f"\n[Свежие результаты поиска в интернете:\n{web_results}]"
 
     cfg = get_user_config(user_id)
     selected_text_model = AVAILABLE_TEXT_MODELS[cfg["model_key"]][1]
     system_prompt = build_system_prompt(user_id)
 
-    user_histories[user_id].append({"role": "user", "content": message.text + weather_context})
+    user_histories[user_id].append({"role": "user", "content": text_stripped + extra_context})
     messages_payload = [system_prompt] + user_histories[user_id][-12:]
 
     try:
