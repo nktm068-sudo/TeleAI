@@ -2,8 +2,10 @@ import asyncio
 import base64
 import io
 import os
+import re
 import time
 from collections import deque
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart, Command
@@ -57,6 +59,100 @@ class SettingsStates(StatesGroup):
     waiting_for_age = State()
 
 
+WEATHER_DESCRIPTIONS = {
+    0: "ясно и чистое небо",
+    1: "преимущественно ясно",
+    2: "переменная облачность",
+    3: "пасмурно",
+    45: "туман",
+    48: "изморозь и туман",
+    51: "лёгкая морось",
+    53: "умеренная морось",
+    55: "сильная морось",
+    61: "небольшой дождь",
+    63: "умеренный дождь",
+    65: "сильный дождь",
+    71: "небольшой снег",
+    73: "умеренный снегопад",
+    75: "сильный снегопад",
+    77: "снежные зёрна",
+    80: "кратковременный ливень",
+    85: "слабый снежный заряд",
+    86: "сильный снежный заряд",
+    95: "гроза",
+}
+
+
+async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в указанной точке") -> str:
+    """Получает текущую погоду по координатам через бесплатный Open-Meteo API."""
+    weather_url = fix_url(
+        f"https : // api . open-meteo . com / v1 / forecast?latitude={lat}&longitude={lon}"
+        "&current=temperature_2m,apparent_temperature,wind_speed_10m,weather_code&timezone=auto"
+    )
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(weather_url, timeout=10) as resp:
+                if resp.status != 200:
+                    return f"Не удалось получить погоду {place_label}, попробуй чуть позже."
+                data = await resp.json()
+                current = data.get("current", {})
+                temp = current.get("temperature_2m")
+                feels_like = current.get("apparent_temperature")
+                wind_kmh = current.get("wind_speed_10m", 0)
+                wind_ms = round(wind_kmh / 3.6, 1)
+                code = current.get("weather_code", 0)
+                desc = WEATHER_DESCRIPTIONS.get(code, "переменная погода")
+
+                return (
+                    f"❄️ Погода ({place_label}) прямо сейчас:\n"
+                    f"• На улице: {desc}\n"
+                    f"• Температура: {temp} °C (ощущается как {feels_like} °C)\n"
+                    f"• Ветер: {wind_ms} м/с"
+                )
+    except Exception:
+        return f"Сейчас не получилось загрузить свежую сводку погоды ({place_label})."
+
+
+async def fetch_weather_by_city(city_name: str) -> str | None:
+    """Ищет координаты любого города по названию и возвращает его актуальную погоду."""
+    geo_url = fix_url(
+        f"https : // geocoding-api . open-meteo . com / v1 / search?name={city_name}&count=1&language=ru&format=json"
+    )
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(geo_url, timeout=10) as resp:
+                if resp.status != 200:
+                    return None
+                geo_data = await resp.json()
+                results = geo_data.get("results")
+                if not results:
+                    return None
+                city_info = results[0]
+                lat = city_info["latitude"]
+                lon = city_info["longitude"]
+                found_name = city_info.get("name", city_name)
+                country = city_info.get("country", "")
+                label = f"{found_name}, {country}" if country else found_name
+                return await fetch_weather_by_coords(lat, lon, place_label=label)
+    except Exception:
+        return None
+
+
+def extract_city_from_weather_query(text: str) -> str | None:
+    """Пытается вытащить название города из вопроса о погоде."""
+    clean = re.sub(r"[?!.,;:()\"«»]", " ", text.strip())
+    match = re.search(r"погод[аеуы]\s+(?:в|во|для|по)?\s*([А-Яа-яA-Za-z\-]+(?:\s+[А-Яа-яA-Za-z\-]+)?)", clean, re.IGNORECASE)
+    if match:
+        candidate = match.group(1).strip()
+        stop_words = {"сейчас", "сегодня", "завтра", "утром", "вечером", "ночью", "городе", "этом"}
+        if candidate.lower() not in stop_words:
+            # Срезаем типичные окончания предложного падежа для более точного поиска города
+            if len(candidate) > 4 and candidate.lower().endswith(("е", "и", "у")):
+                candidate = candidate[:-1]
+            return candidate
+    return None
+
+
 def get_user_config(user_id: int) -> dict:
     """Возвращает настройки конкретного пользователя (или создаёт стандартные)."""
     if user_id not in user_settings:
@@ -71,7 +167,7 @@ def get_user_config(user_id: int) -> dict:
 
 
 def build_system_prompt(user_id: int) -> dict:
-    """Формирует системный промпт на основе персональных настроек пользователя."""
+    """Формирует системный промпт на основе персональных настроек пользователя и системного новогоднего характера."""
     cfg = get_user_config(user_id)
     name = cfg["name"]
     gender = cfg["gender"]
@@ -85,7 +181,13 @@ def build_system_prompt(user_id: int) -> dict:
 
     persona_text = " ".join(persona_parts)
 
-    style_rules = ""
+    # Системный новогодний характер (вшит в систему постоянно)
+    system_mood_rule = (
+        "У тебя тёплый, весёлый и праздничный новогодний характер! "
+        "Создавай уютную зимнюю атмосферу в диалоге, радуйся приближению Нового года, "
+        "иногда уместно упоминай снег, гирлянды, мандарины и новогоднее чудо, но оставайся полезным и точным помощником. "
+    )
+
     if cfg.get("clean_ru_no_latex", True):
         style_rules = (
             "Отвечай исключительно на грамотном, естественном русском языке, избегай дословного машинного перевода терминов с английского. "
@@ -97,10 +199,10 @@ def build_system_prompt(user_id: int) -> dict:
     return {
         "role": "system",
         "content": (
-            f"{persona_text} Ты умный, быстрый и дружелюбный ИИ-ассистент в Telegram, "
-            "который умеет работать и с текстом, и с изображениями. "
+            f"{persona_text} {system_mood_rule} "
+            "Ты умный ИИ-ассистент в Telegram, который умеет работать с текстом, картинками, голосовыми сообщениями и актуальной погодой в любых городах мира. "
             "СТРОГОЕ ПРАВИЛО: никогда не упоминай, на какой языковой модели ты работаешь, "
-            "не называй OpenAI, GPT, OSS, Qwen, Groq или любые технические названия моделей и провайдеров. "
+            "не называй OpenAI, GPT, OSS, Qwen, Whisper, Groq или любые технические названия моделей и провайдеров. "
             f"Если спросят, кто ты или на чём работаешь — отвечай только, что ты {name}. "
             f"{style_rules}"
         )
@@ -168,8 +270,8 @@ async def cmd_start(message: types.Message, state: FSMContext):
     user_histories[user_id] = []
     cfg = get_user_config(user_id)
     await message.answer(
-        f"Привет! Я {cfg['name']}.\n"
-        "Пиши любой вопрос или скидывай картинку — я разберусь.\n\n"
+        f"🎄 Привет! Я {cfg['name']}!\n"
+        "Пиши любой вопрос, записывай голосовое, скидывай картинку или отправь геопозицию (либо спроси погоду в любом городе) — я всё расскажу.\n\n"
         "Команды:\n"
         "/settings — настроить имя, пол, возраст, модель и стиль речи\n"
         "/clear — сбросить память диалога"
@@ -181,7 +283,7 @@ async def cmd_clear(message: types.Message, state: FSMContext):
     await state.clear()
     user_id = message.from_user.id
     user_histories[user_id] = []
-    await message.answer("Память диалога очищена. О чём поговорим дальше?")
+    await message.answer("❄️ Память диалога очищена! О чём поговорим дальше?")
 
 
 @dp.message(Command("settings"))
@@ -198,7 +300,7 @@ async def cmd_settings(message: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "set_name")
 async def cb_set_name(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(SettingsStates.waiting_for_name)
-    await callback.message.answer("Напиши новое имя для бота (например: Алиса, Джарвис или TeleAI):")
+    await callback.message.answer("Напиши новое имя для бота (например: Алиса, Снегурочка или TeleAI):")
     await callback.answer()
 
 
@@ -220,14 +322,14 @@ async def process_new_name(message: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "set_age")
 async def cb_set_age(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(SettingsStates.waiting_for_age)
-    await callback.message.answer("Напиши, сколько лет должно быть боту (числом, например: 18):")
+    await callback.message.answer("Напиши, сколько лет должно быть боту (числом, например: 9):")
     await callback.answer()
 
 
 @dp.message(SettingsStates.waiting_for_age)
 async def process_new_age(message: types.Message, state: FSMContext):
     if not message.text or not message.text.strip().isdigit():
-        await message.answer("Введи возраст просто числом (например, 16 или 25):")
+        await message.answer("Введи возраст просто числом (например, 9 или 25):")
         return
     user_id = message.from_user.id
     cfg = get_user_config(user_id)
@@ -297,6 +399,146 @@ async def cb_reset_settings(callback: types.CallbackQuery):
     await callback.answer("Настройки сброшены!")
 
 
+@dp.message(F.location)
+async def handle_location(message: types.Message):
+    """Показывает актуальную погоду для любой отправленной геолокации."""
+    user_id = message.from_user.id
+    allowed, wait_minutes = can_user_send_message(user_id)
+    if not allowed:
+        await message.answer(
+            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
+            f"Попробуй снова примерно через {wait_minutes} мин."
+        )
+        return
+
+    lat = message.location.latitude
+    lon = message.location.longitude
+
+    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+    weather_report = await fetch_weather_by_coords(lat, lon, place_label="по твоей геолокации")
+    await message.answer(weather_report)
+
+
+@dp.message(F.voice | F.audio)
+async def handle_voice(message: types.Message):
+    """Распознаёт голосовые сообщения в текст и отвечает на них."""
+    user_id = message.from_user.id
+
+    allowed, wait_minutes = can_user_send_message(user_id)
+    if not allowed:
+        await message.answer(
+            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
+            f"Попробуй снова примерно через {wait_minutes} мин."
+        )
+        return
+
+    if user_id not in user_histories:
+        user_histories[user_id] = []
+
+    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+
+    try:
+        media = message.voice or message.audio
+        buffer = io.BytesIO()
+        await bot.download(media, destination=buffer)
+        buffer.seek(0)
+        buffer.name = "voice.ogg" if message.voice else (message.audio.file_name or "audio.mp3")
+
+        transcription = await client.audio.transcriptions.create(
+            file=buffer,
+            model=AUDIO_MODEL_NAME,
+            language="ru"
+        )
+        recognized_text = transcription.text.strip()
+
+        if not recognized_text:
+            await message.answer("Не удалось разобрать слова в голосовом сообщении. Попробуй записать ещё раз.")
+            return
+
+        cfg = get_user_config(user_id)
+        selected_text_model = AVAILABLE_TEXT_MODELS[cfg["model_key"]][1]
+        system_prompt = build_system_prompt(user_id)
+
+        user_histories[user_id].append({"role": "user", "content": recognized_text})
+        messages_payload = [system_prompt] + user_histories[user_id][-12:]
+
+        response = await client.chat.completions.create(
+            model=selected_text_model,
+            messages=messages_payload,
+            temperature=0.7,
+            max_tokens=2048
+        )
+
+        reply_text = response.choices[0].message.content
+        user_histories[user_id].append({"role": "assistant", "content": reply_text})
+
+        for i in range(0, len(reply_text), 4000):
+            await message.answer(reply_text[i:i + 4000])
+
+    except Exception as e:
+        await message.answer(f"Произошла ошибка при обработке голосового сообщения:\n{e}")
+
+
+@dp.message(F.photo)
+async def handle_photo(message: types.Message):
+    user_id = message.from_user.id
+
+    allowed, wait_minutes = can_user_send_message(user_id)
+    if not allowed:
+        await message.answer(
+            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
+            f"Попробуй снова примерно через {wait_minutes} мин."
+        )
+        return
+
+    if user_id not in user_histories:
+        user_histories[user_id] = []
+
+    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+
+    try:
+        photo = message.photo[-1]
+        buffer = io.BytesIO()
+        await bot.download(photo, destination=buffer)
+        image_base64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+        caption_text = message.caption or "Посмотри на это изображение и подробно ответь, что на нём происходит."
+
+        vision_message = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": caption_text},
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:image/jpeg;base64,{image_base64}"
+                    }
+                }
+            ]
+        }
+
+        system_prompt = build_system_prompt(user_id)
+        messages_payload = [system_prompt] + user_histories[user_id][-8:] + [vision_message]
+
+        response = await client.chat.completions.create(
+            model=VISION_MODEL_NAME,
+            messages=messages_payload,
+            temperature=0.7,
+            max_tokens=2048
+        )
+
+        reply_text = response.choices[0].message.content
+
+        user_histories[user_id].append({"role": "user", "content": f"[Пользователь отправил фото]: {caption_text}"})
+        user_histories[user_id].append({"role": "assistant", "content": reply_text})
+
+        for i in range(0, len(reply_text), 4000):
+            await message.answer(reply_text[i:i + 4000])
+
+    except Exception as e:
+        await message.answer(f"Произошла ошибка при обработке голосового сообщения:\n{e}")
+
+
 @dp.message(F.photo)
 async def handle_photo(message: types.Message):
     user_id = message.from_user.id
@@ -355,67 +597,6 @@ async def handle_photo(message: types.Message):
 
     except Exception as e:
         await message.answer(f"Произошла ошибка при обработке картинки:\n{e}")
-@dp.message(F.voice | F.audio)
-async def handle_voice(message: types.Message):
-    """Распознаёт голосовые сообщения в текст и отвечает на них."""
-    user_id = message.from_user.id
-
-    allowed, wait_minutes = can_user_send_message(user_id)
-    if not allowed:
-        await message.answer(
-            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
-            f"Попробуй снова примерно через {wait_minutes} мин."
-        )
-        return
-
-    if user_id not in user_histories:
-        user_histories[user_id] = []
-
-    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
-
-    try:
-        # Скачиваем голосовое или аудиофайл в буфер памяти
-        media = message.voice or message.audio
-        buffer = io.BytesIO()
-        await bot.download(media, destination=buffer)
-        buffer.seek(0)
-        buffer.name = "voice.ogg" if message.voice else (message.audio.file_name or "audio.mp3")
-
-        # 1. Переводим голос в текст
-        transcription = await client.audio.transcriptions.create(
-            file=buffer,
-            model=AUDIO_MODEL_NAME,
-            language="ru"
-        )
-        recognized_text = transcription.text.strip()
-
-        if not recognized_text:
-            await message.answer("Не удалось разобрать слова в голосовом сообщении. Попробуй записать ещё раз.")
-            return
-
-        # 2. Отправляем распознанный текст в основную модель с твоими настройками
-        cfg = get_user_config(user_id)
-        selected_text_model = AVAILABLE_TEXT_MODELS[cfg["model_key"]][1]
-        system_prompt = build_system_prompt(user_id)
-
-        user_histories[user_id].append({"role": "user", "content": recognized_text})
-        messages_payload = [system_prompt] + user_histories[user_id][-12:]
-
-        response = await client.chat.completions.create(
-            model=selected_text_model,
-            messages=messages_payload,
-            temperature=0.7,
-            max_tokens=2048
-        )
-
-        reply_text = response.choices[0].message.content
-        user_histories[user_id].append({"role": "assistant", "content": reply_text})
-
-        for i in range(0, len(reply_text), 4000):
-            await message.answer(reply_text[i:i + 4000])
-
-    except Exception as e:
-        await message.answer(f"Произошла ошибка при обработке голосового сообщения:\n{e}")
 
 
 @dp.message(F.text)
@@ -435,11 +616,19 @@ async def handle_message(message: types.Message):
 
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
 
+    weather_context = ""
+    if "погод" in message.text.lower():
+        city_name = extract_city_from_weather_query(message.text)
+        if city_name:
+            live_weather = await fetch_weather_by_city(city_name)
+            if live_weather:
+                weather_context = f"\n[Актуальная сводка погоды для ответа пользователю:\n{live_weather}]"
+
     cfg = get_user_config(user_id)
     selected_text_model = AVAILABLE_TEXT_MODELS[cfg["model_key"]][1]
     system_prompt = build_system_prompt(user_id)
 
-    user_histories[user_id].append({"role": "user", "content": message.text})
+    user_histories[user_id].append({"role": "user", "content": message.text + weather_context})
     messages_payload = [system_prompt] + user_histories[user_id][-12:]
 
     try:
