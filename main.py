@@ -87,34 +87,76 @@ WEATHER_DESCRIPTIONS = {
 
 
 async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в указанной точке") -> str:
-    """Получает текущую погоду по координатам через бесплатный Open-Meteo API."""
+    """Получает текущую погоду и прогноз на завтра (Open-Meteo + резервный wttr.in)."""
     weather_url = fix_url(
         f"https : // api . open-meteo . com / v1 / forecast?latitude={lat}&longitude={lon}"
-        "&current=temperature_2m,apparent_temperature,wind_speed_10m,weather_code&timezone=auto"
+        "&current=temperature_2m,apparent_temperature,wind_speed_10m,weather_code"
+        "&daily=temperature_2m_max,temperature_2m_min,weather_code&forecast_days=2&timezone=auto"
     )
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(weather_url, timeout=10) as resp:
-                if resp.status != 200:
-                    return f"Не удалось получить погоду ({place_label}), попробуй чуть позже."
-                data = await resp.json()
-                current = data.get("current", {})
-                temp = current.get("temperature_2m")
-                feels_like = current.get("apparent_temperature")
-                wind_kmh = current.get("wind_speed_10m", 0)
-                wind_ms = round(wind_kmh / 3.6, 1)
-                code = current.get("weather_code", 0)
-                desc = WEATHER_DESCRIPTIONS.get(code, "переменная погода")
+            async with session.get(weather_url, timeout=8) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    current = data.get("current", {})
+                    temp = current.get("temperature_2m")
+                    feels_like = current.get("apparent_temperature")
+                    wind_kmh = current.get("wind_speed_10m", 0)
+                    wind_ms = round(wind_kmh / 3.6, 1)
+                    code = current.get("weather_code", 0)
+                    desc = WEATHER_DESCRIPTIONS.get(code, "переменная погода")
 
-                return (
-                    f"❄️ Погода ({place_label}) прямо сейчас:\n"
-                    f"• На улице: {desc}\n"
-                    f"• Температура: {temp} °C (ощущается как {feels_like} °C)\n"
-                    f"• Ветер: {wind_ms} м/с"
-                )
+                    report = (
+                        f"❄️ Погода ({place_label}) прямо сейчас:\n"
+                        f"• На улице: {desc}\n"
+                        f"• Температура: {temp} °C (ощущается как {feels_like} °C)\n"
+                        f"• Ветер: {wind_ms} м/с"
+                    )
+
+                    daily = data.get("daily", {})
+                    max_temps = daily.get("temperature_2m_max", [])
+                    min_temps = daily.get("temperature_2m_min", [])
+                    daily_codes = daily.get("weather_code", [])
+                    if len(max_temps) >= 2 and len(min_temps) >= 2:
+                        tomorrow_desc = WEATHER_DESCRIPTIONS.get(daily_codes[1], "зимняя погода")
+                        report += (
+                            f"\n\n📅 Прогноз на завтра:\n"
+                            f"• Днём: до {max_temps[1]} °C, ночью: до {min_temps[1]} °C ({tomorrow_desc})"
+                        )
+                    return report
     except Exception:
-        return f"Сейчас не получилось загрузить свежую сводку погоды ({place_label})."
+        pass
 
+    # Запасной канал через wttr.in, если первый сервис временно недоступен
+    wttr_url = fix_url(f"https : // wttr . in / {lat},{lon}?format=j1&lang=ru")
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(wttr_url, timeout=10) as resp:
+                if resp.status == 200:
+                    w_data = await resp.json()
+                    curr = w_data["current_condition"][0]
+                    temp = curr.get("temp_C")
+                    feels = curr.get("FeelsLikeC")
+                    wind_ms = round(float(curr.get("windspeedKmph", 0)) / 3.6, 1)
+                    desc_list = curr.get("lang_ru") or curr.get("weatherDesc") or [{"value": "зимняя погода"}]
+                    desc = desc_list[0].get("value", "")
+
+                    report = (
+                        f"❄️ Погода ({place_label}) прямо сейчас:\n"
+                        f"• На улице: {desc}\n"
+                        f"• Температура: {temp} °C (ощущается как {feels} °C)\n"
+                        f"• Ветер: {wind_ms} м/с"
+                    )
+                    weather_days = w_data.get("weather", [])
+                    if len(weather_days) >= 2:
+                        t_max = weather_days[1].get("maxtempC")
+                        t_min = weather_days[1].get("mintempC")
+                        report += f"\n\n📅 Прогноз на завтра:\n• Днём: до {t_max} °C, ночью: до {t_min} °C"
+                    return report
+    except Exception:
+        pass
+
+    return f"Сейчас оба метеосервиса временно не отвечают для точки ({place_label})."
 
 async def fetch_weather_by_city(city_name: str) -> str | None:
     """Ищет координаты любого города по названию и возвращает его актуальную погоду."""
