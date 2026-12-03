@@ -33,6 +33,7 @@ AVAILABLE_TEXT_MODELS = {
     "120b": ("GPT-OSS 120B (умная)", "openai/gpt-oss-120b"),
 }
 VISION_MODEL_NAME = "qwen/qwen3.8-27b"
+AUDIO_MODEL_NAME = "whisper-large-v3-turbo"
 MODEL_URL = fix_url("https : // api . groq . com / openai / v1")
 
 MAX_MESSAGES_PER_USER_HOUR = 200
