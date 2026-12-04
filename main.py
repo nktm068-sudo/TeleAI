@@ -112,6 +112,33 @@ WEATHER_DESCRIPTIONS = {
 }
 
 
+async def translate_text(text: str, source_lang: str = "en", target_lang: str = "ru") -> str:
+    """Переводит текст через неофициальный Google API (с разбитой ссылкой от обрезки)."""
+    if not text:
+        return ""
+    base_url = fix_url(
+        "h t t p s : / / t r a n s l a t e . g o o g l e a p i s . c o m / t r a n s l a t e _ a / s i n g l e"
+    )
+    params = {
+        "client": "gtx",
+        "sl": source_lang,
+        "tl": target_lang,
+        "dt": "t",
+        "q": text,
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(base_url, params=params, timeout=10) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    # Структура ответа Google API: data[0][0][0]
+                    if data and isinstance(data, list) and data[0] and data[0][0]:
+                        return data[0][0][0]
+    except Exception as e:
+        log.warning(f"Ошибка Google Translate: {e}")
+    return text  # Если не перевелось, возвращаем оригинал
+
+
 async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в указанной точке") -> str:
     """Получает текущую погоду и прогноз на завтра (Open-Meteo + резервный wttr.in)."""
     weather_url = fix_url(
@@ -121,7 +148,7 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
     )
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(weather_url, timeout=8) as resp:
+            async with session.get(weather_url, timeout=10) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     current = data.get("current", {})
@@ -150,10 +177,13 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                             f"• Днём: до {max_temps[1]} °C, ночью: до {min_temps[1]} °C ({tomorrow_desc})"
                         )
                     return report
+                else:
+                    log.warning(f"Open-Meteo вернул статус {resp.status}")
     except Exception as e:
-        log.warning("Open-Meteo упал (%s,%s): %s", lat, lon, e)
+        log.warning(f"Open-Meteo упал по таймауту или ошибке: {e}")
 
-    wttr_url = fix_url(f"https : // wttr . in / {lat},{lon}?format=j1&lang=ru")
+    # Резервный wttr.in с переводом
+    wttr_url = fix_url(f"h t t p s : / / w t t r . i n / {lat},{lon}?format=j1")
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(wttr_url, timeout=10) as resp:
@@ -163,8 +193,16 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                     temp = curr.get("temp_C")
                     feels = curr.get("FeelsLikeC")
                     wind_ms = round(float(curr.get("windspeedKmph", 0)) / 3.6, 1)
-                    desc_list = curr.get("lang_ru") or curr.get("weatherDesc") or [{"value": "переменная погода"}]
-                    desc = desc_list[0].get("value", "")
+                    
+                    # Пытаемся взять готовый русский перевод
+                    desc_list = curr.get("lang_ru")
+                    if desc_list and isinstance(desc_list, list):
+                        desc = desc_list[0].get("value", "переменная погода")
+                    else:
+                        # Если русского нет, берем английский и переводим через Google
+                        eng_desc_list = curr.get("weatherDesc")
+                        eng_desc = eng_desc_list[0].get("value", "") if eng_desc_list else ""
+                        desc = await translate_text(eng_desc, "en", "ru") if eng_desc else "переменная погода"
 
                     report = (
                         f"Погода ({place_label}) прямо сейчас:\n"
@@ -172,16 +210,33 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                         f"• Температура: {temp} °C (ощущается как {feels} °C)\n"
                         f"• Ветер: {wind_ms} м/с"
                     )
+                    
                     weather_days = w_data.get("weather", [])
                     if len(weather_days) >= 2:
                         t_max = weather_days[1].get("maxtempC")
                         t_min = weather_days[1].get("mintempC")
-                        report += f"\n\nПрогноз на завтра:\n• Днём: до {t_max} °C, ночью: до {t_min} °C"
-                    return report
-    except Exception as e:
-        log.warning("wttr.in упал (%s,%s): %s", lat, lon, e)
+                        
+                        # Переводим описание на завтра
+                        tomorrow_desc_list = weather_days[1].get("lang_ru")
+                        if tomorrow_desc_list and isinstance(tomorrow_desc_list, list):
+                            tomorrow_desc = tomorrow_desc_list[0].get("value", "")
+                        else:
+                            eng_tomorrow_list = weather_days[1].get("weatherDesc")
+                            eng_tomorrow = eng_tomorrow_list[0].get("value", "") if eng_tomorrow_list else ""
+                            tomorrow_desc = await translate_text(eng_tomorrow, "en", "ru") if eng_tomorrow else ""
 
-    return f"Сейчас оба метеосервиса временно не отвечают для точки ({place_label})."
+                        report += f"\n\nПрогноз на завтра:\n• Днём: до {t_max} °C, ночью: до {t_min} °C"
+                        if tomorrow_desc:
+                            report += f" ({tomorrow_desc})"
+                            
+                    return report
+                else:
+                    log.warning(f"wttr.in вернул статус {resp.status}")
+    except Exception as e:
+        log.warning(f"wttr.in упал по таймауту или ошибке: {e}")
+
+    log.error(f"Все погодные API упали для {place_label}")
+    return "" # Возвращаем пустоту, чтобы сработал резервный поиск
 
 
 async def fetch_weather_by_city(city_name: str) -> str | None:
@@ -210,7 +265,7 @@ async def fetch_weather_by_city(city_name: str) -> str | None:
                 label = f"{found_name}, {country}" if country else found_name
                 return await fetch_weather_by_coords(lat, lon, place_label=label)
     except Exception as e:
-        log.warning("Geocoding упал для '%s': %s", city_name, e)
+        log.warning(f"Geocoding упал для '{city_name}': {e}")
         return None
 
 
@@ -257,14 +312,12 @@ def extract_city_from_weather_query(text: str) -> str | None:
     """Вытаскивает название города из вопроса о погоде."""
     clean = re.sub(r"[?!.,;:()\"«»]", " ", text.strip())
     
-    # Ищем паттерн "погода в <Город>"
     match = re.search(
         r"погод[аеуы]\s+(?:в|во|для|по)\s+([А-Яа-яA-Za-z\-]+(?:\s+[А-Яа-яA-Za-z\-]+)?)",
         clean,
         re.IGNORECASE,
     )
     if not match:
-        # Если предлога нет, ищем просто "погода <Город>"
         match = re.search(
             r"погод[аеуы]\s+([А-Яа-яA-Za-z\-]+(?:\s+[А-Яа-яA-Za-z\-]+)?)",
             clean,
@@ -273,7 +326,6 @@ def extract_city_from_weather_query(text: str) -> str | None:
         
     if match:
         candidate = match.group(1).strip()
-        # Отсекаем лишние слова, которые не являются городом
         stop_words = {"сейчас", "сегодня", "завтра", "утром", "вечером", "ночью", "городе", "этом", "какая", "какой"}
         if candidate.lower() not in stop_words:
             return candidate
@@ -293,7 +345,7 @@ def _sync_web_search(query: str, max_results: int = 5) -> str:
             lines.append(f"{idx}. {title}: {body}")
         return "\n".join(lines)
     except Exception as e:
-        log.warning("Web search упал: %s", e)
+        log.warning(f"Web search упал: {e}")
         return ""
 
 
@@ -493,7 +545,7 @@ async def cmd_search(message: types.Message):
         trim_history(user_id)
         await send_long_text(message, reply_text)
     except Exception as e:
-        log.exception("Ошибка в /search: %s", e)
+        log.exception(f"Ошибка в /search: {e}")
         await message.answer("Не получилось обработать поиск.")
 
 
@@ -659,7 +711,7 @@ async def handle_voice(message: types.Message):
         await send_long_text(message, reply_text)
 
     except Exception as e:
-        log.exception("Ошибка в handle_voice: %s", e)
+        log.exception(f"Ошибка в handle_voice: {e}")
         await message.answer("Не получилось обработать голосовое сообщение.")
 
 
@@ -716,7 +768,7 @@ async def handle_photo(message: types.Message):
         await send_long_text(message, reply_text)
 
     except Exception as e:
-        log.exception("Ошибка в handle_photo: %s", e)
+        log.exception(f"Ошибка в handle_photo: {e}")
         await message.answer("Не получилось обработать картинку.")
 
 
@@ -738,13 +790,21 @@ async def handle_message(message: types.Message):
 
     extra_context = ""
 
+    # 1. Проверяем, не спрашивает ли пользователь погоду
     if "погод" in text_lower:
         city_name = extract_city_from_weather_query(text_stripped)
         if city_name:
             live_weather = await fetch_weather_for_query(city_name)
             if live_weather:
                 extra_context = f"\n[Актуальная сводка погоды для ответа пользователю:\n{live_weather}]"
+            else:
+                # Если API упали, ищем погоду через поисковик
+                log.info(f"API погоды не ответили, ищу через поиск: {city_name}")
+                web_weather = await search_web(f"погода в {city_name} на завтра")
+                if web_weather:
+                    extra_context = f"\n[Данные о погоде из поиска:\n{web_weather}]"
 
+    # 2. Проверяем триггеры поиска в интернете
     search_triggers = (
         "найди в интернете", "поищи в интернете", "погугли",
         "последние новости", "курс доллара", "курс евро", "что нового",
@@ -777,7 +837,7 @@ async def handle_message(message: types.Message):
         await send_long_text(message, reply_text)
 
     except Exception as e:
-        log.exception("Ошибка в handle_message: %s", e)
+        log.exception(f"Ошибка в handle_message: {e}")
         await message.answer("Произошла ошибка при генерации ответа.")
 
 
