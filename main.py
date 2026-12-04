@@ -1,12 +1,14 @@
 import asyncio
 import base64
+import html
 import io
+import logging
 import os
-import random
 import re
 import time
 from collections import deque
 from urllib.parse import quote
+
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
@@ -14,10 +16,17 @@ from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from ddgs import DDGS
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
+
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+log = logging.getLogger("teleai")
 
 
 def fix_url(spaced_url: str) -> str:
@@ -43,6 +52,15 @@ MODEL_URL = fix_url("https : // api . groq . com / openai / v1")
 
 MAX_MESSAGES_PER_USER_HOUR = 200
 WINDOW_SECONDS = 3600
+MAX_HISTORY_ITEMS = 40  # сколько сообщений хранить в памяти на юзера
+
+DEFAULT_SETTINGS = {
+    "name": "TeleAI",
+    "gender": "Не указан",
+    "age": "Не указан",
+    "model_key": "20b",
+    "clean_ru_no_latex": True,
+}
 
 user_requests: dict[int, deque] = {}
 user_histories: dict[int, list] = {}
@@ -53,7 +71,7 @@ dp = Dispatcher(storage=MemoryStorage())
 
 client = AsyncOpenAI(
     base_url=MODEL_URL,
-    api_key=GROQ_API_KEY
+    api_key=GROQ_API_KEY,
 )
 
 
@@ -72,17 +90,25 @@ WEATHER_DESCRIPTIONS = {
     51: "лёгкая морось",
     53: "умеренная морось",
     55: "сильная морось",
+    56: "лёгкая ледяная морось",
+    57: "сильная ледяная морось",
     61: "небольшой дождь",
     63: "умеренный дождь",
     65: "сильный дождь",
+    66: "лёгкий ледяной дождь",
+    67: "сильный ледяной дождь",
     71: "небольшой снег",
     73: "умеренный снегопад",
     75: "сильный снегопад",
     77: "снежные зёрна",
     80: "кратковременный ливень",
+    81: "умеренный ливень",
+    82: "сильный ливень",
     85: "слабый снежный заряд",
     86: "сильный снежный заряд",
     95: "гроза",
+    96: "гроза с небольшим градом",
+    99: "гроза с сильным градом",
 }
 
 
@@ -124,8 +150,8 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                             f"• Днём: до {max_temps[1]} °C, ночью: до {min_temps[1]} °C ({tomorrow_desc})"
                         )
                     return report
-    except Exception:
-        pass
+    except Exception as e:
+        log.warning("Open-Meteo упал (%s,%s): %s", lat, lon, e)
 
     # Запасной канал через wttr.in, если первый сервис временно недоступен
     wttr_url = fix_url(f"https : // wttr . in / {lat},{lon}?format=j1&lang=ru")
@@ -153,10 +179,11 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                         t_min = weather_days[1].get("mintempC")
                         report += f"\n\n📅 Прогноз на завтра:\n• Днём: до {t_max} °C, ночью: до {t_min} °C"
                     return report
-    except Exception:
-        pass
+    except Exception as e:
+        log.warning("wttr.in упал (%s,%s): %s", lat, lon, e)
 
     return f"Сейчас оба метеосервиса временно не отвечают для точки ({place_label})."
+
 
 async def fetch_weather_by_city(city_name: str) -> str | None:
     """Ищет координаты любого города по названию и возвращает его актуальную погоду."""
@@ -183,20 +210,63 @@ async def fetch_weather_by_city(city_name: str) -> str | None:
                 country = city_info.get("country", "")
                 label = f"{found_name}, {country}" if country else found_name
                 return await fetch_weather_by_coords(lat, lon, place_label=label)
-    except Exception:
+    except Exception as e:
+        log.warning("Geocoding упал для '%s': %s", city_name, e)
         return None
+
+
+def _build_city_candidates(candidate: str) -> list[str]:
+    """Генерирует возможные варианты названия города (падежи и т.п.)."""
+    candidate = candidate.strip()
+    if not candidate:
+        return []
+
+    variants: list[str] = [candidate]
+
+    suffixes = (
+        "ами", "ями", "ого", "его", "ому", "ему",
+        "ой", "ей", "ах", "ях", "ом", "ем", "ам", "ям",
+        "а", "я", "е", "и", "у", "ю", "ы", "о",
+    )
+    lower = candidate.lower()
+    for suffix in suffixes:
+        if lower.endswith(suffix) and len(lower) - len(suffix) >= 3:
+            base = candidate[: -len(suffix)]
+            if base.lower() != candidate.lower():
+                variants.append(base)
+                break
+
+    seen = set()
+    result = []
+    for v in variants:
+        key = v.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(v)
+    return result
+
+
+async def fetch_weather_for_query(raw_city: str) -> str | None:
+    """Пробует несколько вариантов названия города, пока не найдёт погоду."""
+    for candidate in _build_city_candidates(raw_city):
+        weather = await fetch_weather_by_city(candidate)
+        if weather:
+            return weather
+    return None
 
 
 def extract_city_from_weather_query(text: str) -> str | None:
     """Пытается вытащить название города из вопроса о погоде."""
     clean = re.sub(r"[?!.,;:()\"«»]", " ", text.strip())
-    match = re.search(r"погод[аеуы]\s+(?:в|во|для|по)?\s*([А-Яа-яA-Za-z\-]+(?:\s+[А-Яа-яA-Za-z\-]+)?)", clean, re.IGNORECASE)
+    match = re.search(
+        r"погод[аеуы]\s+(?:в|во|для|по)?\s*([А-Яа-яA-Za-z\-]+(?:\s+[А-Яа-яA-Za-z\-]+)?)",
+        clean,
+        re.IGNORECASE,
+    )
     if match:
         candidate = match.group(1).strip()
         stop_words = {"сейчас", "сегодня", "завтра", "утром", "вечером", "ночью", "городе", "этом"}
         if candidate.lower() not in stop_words:
-            if len(candidate) > 4 and candidate.lower().endswith(("е", "и", "у")):
-                candidate = candidate[:-1]
             return candidate
     return None
 
@@ -213,7 +283,8 @@ def _sync_web_search(query: str, max_results: int = 5) -> str:
             body = item.get("body", "")
             lines.append(f"{idx}. {title}: {body}")
         return "\n".join(lines)
-    except Exception:
+    except Exception as e:
+        log.warning("Web search упал: %s", e)
         return ""
 
 
@@ -222,54 +293,10 @@ async def search_web(query: str) -> str:
     return await asyncio.to_thread(_sync_web_search, query)
 
 
-async def generate_image_bytes(user_prompt: str) -> bytes | None:
-    """Переводит описание на английский и генерирует картинку через Pollinations AI."""
-    try:
-        trans_resp = await client.chat.completions.create(
-            model="llama-3.1-8b-instant",
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Translate the user's image description into a detailed, vivid English prompt for an AI image generator. "
-                        "Reply ONLY with the English prompt, nothing else."
-                    )
-                },
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=0.5,
-            max_tokens=200
-        )
-        en_prompt = trans_resp.choices[0].message.content.strip()
-    except Exception:
-        en_prompt = user_prompt
-
-    encoded_prompt = quote(en_prompt)
-    seed = random.randint(1, 999999)
-    image_url = fix_url(
-        f"https : // image . pollinations . ai / prompt / {encoded_prompt}?width=1024&height=1024&seed={seed}&model=flux&nologo=true"
-    )
-
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(image_url, timeout=45) as resp:
-                if resp.status == 200:
-                    return await resp.read()
-                return None
-    except Exception:
-        return None
-
-
 def get_user_config(user_id: int) -> dict:
     """Возвращает настройки конкретного пользователя (или создаёт стандартные)."""
     if user_id not in user_settings:
-        user_settings[user_id] = {
-            "name": "TeleAI",
-            "gender": "Не указан",
-            "age": "Не указан",
-            "model_key": "20b",
-            "clean_ru_no_latex": True,
-        }
+        user_settings[user_id] = dict(DEFAULT_SETTINGS)
     return user_settings[user_id]
 
 
@@ -306,12 +333,12 @@ def build_system_prompt(user_id: int) -> dict:
         "role": "system",
         "content": (
             f"{persona_text} {system_mood_rule} "
-            "Ты умный ИИ-ассистент в Telegram, который умеет работать с текстом, картинками, голосовыми сообщениями, поиском в интернете, генерацией изображений и погодой. "
+            "Ты умный ИИ-ассистент в Telegram, который умеет работать с текстом, картинками, голосовыми сообщениями, поиском в интернете и погодой. "
             "СТРОГОЕ ПРАВИЛО: никогда не упоминай, на какой языковой модели ты работаешь, "
-            "не называй OpenAI, GPT, OSS, Qwen, Whisper, Groq, Pollinations или любые технические названия моделей и провайдеров. "
+            "не называй OpenAI, GPT, OSS, Qwen, Whisper, Groq или любые технические названия моделей и провайдеров. "
             f"Если спросят, кто ты или на чём работаешь — отвечай только, что ты {name}. "
             f"{style_rules}"
-        )
+        ),
     }
 
 
@@ -339,17 +366,18 @@ def get_settings_text(user_id: int) -> str:
     model_label = AVAILABLE_TEXT_MODELS[cfg["model_key"]][0]
     ru_mode_label = "Вкл" if cfg.get("clean_ru_no_latex", True) else "Выкл"
     return (
-        "⚙️ **Персональные настройки бота**\n\n"
-        f"• **Имя:** {cfg['name']}\n"
-        f"• **Пол:** {cfg['gender']}\n"
-        f"• **Возраст:** {cfg['age']}\n"
-        f"• **Текстовая модель:** {model_label}\n"
-        f"• **Грамотный русский + без LaTeX:** {ru_mode_label}\n\n"
+        "⚙️ <b>Персональные настройки бота</b>\n\n"
+        f"• <b>Имя:</b> {html.escape(cfg['name'])}\n"
+        f"• <b>Пол:</b> {html.escape(cfg['gender'])}\n"
+        f"• <b>Возраст:</b> {html.escape(cfg['age'])}\n"
+        f"• <b>Текстовая модель:</b> {html.escape(model_label)}\n"
+        f"• <b>Грамотный русский + без LaTeX:</b> {ru_mode_label}\n\n"
         "Нажми на нужную кнопку ниже, чтобы изменить параметр:"
     )
 
 
-def can_user_send_message(user_id: int) -> tuple[bool, int]:
+def can_user_send_message(user_id: int, consume: bool = True) -> tuple[bool, int]:
+    """Sliding-window rate-limit. consume=False — только проверка без списания."""
     now = time.time()
 
     if user_id not in user_requests:
@@ -365,8 +393,23 @@ def can_user_send_message(user_id: int) -> tuple[bool, int]:
         wait_minutes = max(1, (wait_seconds + 59) // 60)
         return False, wait_minutes
 
-    timestamps.append(now)
+    if consume:
+        timestamps.append(now)
     return True, 0
+
+
+def trim_history(user_id: int) -> None:
+    """Обрезает историю пользователя, чтобы не росла бесконечно."""
+    history = user_histories.get(user_id)
+    if history and len(history) > MAX_HISTORY_ITEMS:
+        user_histories[user_id] = history[-MAX_HISTORY_ITEMS:]
+
+
+async def send_long_text(message: types.Message, text: str) -> None:
+    """Шлёт длинный текст кусками по 4000 символов с HTML-безопасностью."""
+    safe = html.escape(text)
+    for i in range(0, len(safe), 4000):
+        await message.answer(safe[i:i + 4000], parse_mode="HTML")
 
 
 @dp.message(CommandStart())
@@ -376,10 +419,9 @@ async def cmd_start(message: types.Message, state: FSMContext):
     user_histories[user_id] = []
     cfg = get_user_config(user_id)
     await message.answer(
-        f"🎄 Привет! Я {cfg['name']}!\n"
+        f"🎄 Привет! Я {html.escape(cfg['name'])}!\n"
         "Пиши любой вопрос, записывай голосовое, скидывай картинку или отправь геопозицию.\n\n"
         "Команды:\n"
-        "/image [описание] — нарисовать картинку по тексту\n"
         "/search [запрос] — найти свежую информацию в интернете\n"
         "/settings — настроить имя, пол, возраст, модель и стиль речи\n"
         "/clear — сбросить память диалога"
@@ -401,51 +443,28 @@ async def cmd_settings(message: types.Message, state: FSMContext):
     await message.answer(
         get_settings_text(user_id),
         reply_markup=get_settings_keyboard(user_id),
-        parse_mode="Markdown"
+        parse_mode="HTML",
     )
-
-
-@dp.message(Command("image", "draw"))
-async def cmd_image(message: types.Message):
-    user_id = message.from_user.id
-    allowed, wait_minutes = can_user_send_message(user_id)
-    if not allowed:
-        await message.answer(
-            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
-            f"Попробуй снова примерно через {wait_minutes} мин."
-        )
-        return
-
-    parts = message.text.split(maxsplit=1)
-    if len(parts) < 2 or not parts[1].strip():
-        await message.answer("Напиши после команды описание картинки, например:\n`/image новогодний кот в шапке Санты`", parse_mode="Markdown")
-        return
-
-    prompt_text = parts[1].strip()
-    await bot.send_chat_action(chat_id=message.chat.id, action="upload_photo")
-    img_bytes = await generate_image_bytes(prompt_text)
-
-    if img_bytes:
-        photo_file = BufferedInputFile(img_bytes, filename="teleai_image.jpg")
-        await message.answer_photo(photo=photo_file, caption=f"🎨 Готово по запросу: «{prompt_text}»")
-    else:
-        await message.answer("Не удалось сгенерировать картинку (сервер художника сейчас перегружен). Попробуй ещё раз через минуту!")
 
 
 @dp.message(Command("search"))
 async def cmd_search(message: types.Message):
     user_id = message.from_user.id
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.answer(
+            "Напиши после команды, что найти в интернете, например:\n"
+            "<code>/search курс доллара сегодня</code>",
+            parse_mode="HTML",
+        )
+        return
+
     allowed, wait_minutes = can_user_send_message(user_id)
     if not allowed:
         await message.answer(
             f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
             f"Попробуй снова примерно через {wait_minutes} мин."
         )
-        return
-
-    parts = message.text.split(maxsplit=1)
-    if len(parts) < 2 or not parts[1].strip():
-        await message.answer("Напиши после команды, что найти в интернете, например:\n`/search курс доллара сегодня`", parse_mode="Markdown")
         return
 
     query = parts[1].strip()
@@ -469,22 +488,23 @@ async def cmd_search(message: types.Message):
         "Ответь пользователю на основе этих данных из интернета."
     )
     user_histories[user_id].append({"role": "user", "content": augmented_prompt})
-    messages_payload = [system_prompt] + user_histories[user_id][-10:]
+    trim_history(user_id)
+    messages_payload = [system_prompt] + user_histories[user_id][-12:]
 
     try:
         response = await client.chat.completions.create(
             model=selected_text_model,
             messages=messages_payload,
             temperature=0.6,
-            max_tokens=2048
+            max_tokens=2048,
         )
         reply_text = response.choices[0].message.content
         user_histories[user_id].append({"role": "assistant", "content": reply_text})
-
-        for i in range(0, len(reply_text), 4000):
-            await message.answer(reply_text[i:i + 4000])
+        trim_history(user_id)
+        await send_long_text(message, reply_text)
     except Exception as e:
-        await message.answer(f"Произошла ошибка при обработке поиска:\n{e}")
+        log.exception("Ошибка в /search: %s", e)
+        await message.answer("Не получилось обработать поиск, попробуй ещё раз чуть позже.")
 
 
 @dp.callback_query(F.data == "set_name")
@@ -494,18 +514,16 @@ async def cb_set_name(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@dp.message(SettingsStates.waiting_for_name)
+@dp.message(SettingsStates.waiting_for_name, F.text)
 async def process_new_name(message: types.Message, state: FSMContext):
-    if not message.text:
-        return
     user_id = message.from_user.id
     cfg = get_user_config(user_id)
-    cfg["name"] = message.text.strip()[:30]
+    cfg["name"] = message.text.strip()[:30] or "TeleAI"
     await state.clear()
     await message.answer(
-        f"Готово! Теперь меня зовут **{cfg['name']}**.\n\n" + get_settings_text(user_id),
+        f"Готово! Теперь меня зовут <b>{html.escape(cfg['name'])}</b>.\n\n" + get_settings_text(user_id),
         reply_markup=get_settings_keyboard(user_id),
-        parse_mode="Markdown"
+        parse_mode="HTML",
     )
 
 
@@ -516,9 +534,9 @@ async def cb_set_age(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@dp.message(SettingsStates.waiting_for_age)
+@dp.message(SettingsStates.waiting_for_age, F.text)
 async def process_new_age(message: types.Message, state: FSMContext):
-    if not message.text or not message.text.strip().isdigit():
+    if not message.text.strip().isdigit():
         await message.answer("Введи возраст просто числом (например, 9 или 25):")
         return
     user_id = message.from_user.id
@@ -526,9 +544,9 @@ async def process_new_age(message: types.Message, state: FSMContext):
     cfg["age"] = message.text.strip()[:3]
     await state.clear()
     await message.answer(
-        f"Возраст обновлён!\n\n" + get_settings_text(user_id),
+        "Возраст обновлён!\n\n" + get_settings_text(user_id),
         reply_markup=get_settings_keyboard(user_id),
-        parse_mode="Markdown"
+        parse_mode="HTML",
     )
 
 
@@ -540,7 +558,7 @@ async def cb_set_gender(callback: types.CallbackQuery):
     await callback.message.edit_text(
         get_settings_text(user_id),
         reply_markup=get_settings_keyboard(user_id),
-        parse_mode="Markdown"
+        parse_mode="HTML",
     )
     await callback.answer("Пол обновлён!")
 
@@ -553,7 +571,7 @@ async def cb_toggle_model(callback: types.CallbackQuery):
     await callback.message.edit_text(
         get_settings_text(user_id),
         reply_markup=get_settings_keyboard(user_id),
-        parse_mode="Markdown"
+        parse_mode="HTML",
     )
     await callback.answer("Текстовая модель переключена!")
 
@@ -566,7 +584,7 @@ async def cb_toggle_ru_mode(callback: types.CallbackQuery):
     await callback.message.edit_text(
         get_settings_text(user_id),
         reply_markup=get_settings_keyboard(user_id),
-        parse_mode="Markdown"
+        parse_mode="HTML",
     )
     await callback.answer("Режим языка и формул переключён!")
 
@@ -574,17 +592,11 @@ async def cb_toggle_ru_mode(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "reset_settings")
 async def cb_reset_settings(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    user_settings[user_id] = {
-        "name": "TeleAI",
-        "gender": "Не указан",
-        "age": "Не указан",
-        "model_key": "20b",
-        "clean_ru_no_latex": True,
-    }
+    user_settings[user_id] = dict(DEFAULT_SETTINGS)
     await callback.message.edit_text(
         get_settings_text(user_id),
         reply_markup=get_settings_keyboard(user_id),
-        parse_mode="Markdown"
+        parse_mode="HTML",
     )
     await callback.answer("Настройки сброшены!")
 
@@ -637,7 +649,7 @@ async def handle_voice(message: types.Message):
         transcription = await client.audio.transcriptions.create(
             file=buffer,
             model=AUDIO_MODEL_NAME,
-            language="ru"
+            language="ru",
         )
         recognized_text = transcription.text.strip()
 
@@ -650,23 +662,24 @@ async def handle_voice(message: types.Message):
         system_prompt = build_system_prompt(user_id)
 
         user_histories[user_id].append({"role": "user", "content": recognized_text})
+        trim_history(user_id)
         messages_payload = [system_prompt] + user_histories[user_id][-12:]
 
         response = await client.chat.completions.create(
             model=selected_text_model,
             messages=messages_payload,
             temperature=0.7,
-            max_tokens=2048
+            max_tokens=2048,
         )
 
         reply_text = response.choices[0].message.content
         user_histories[user_id].append({"role": "assistant", "content": reply_text})
-
-        for i in range(0, len(reply_text), 4000):
-            await message.answer(reply_text[i:i + 4000])
+        trim_history(user_id)
+        await send_long_text(message, reply_text)
 
     except Exception as e:
-        await message.answer(f"Произошла ошибка при обработке голосового сообщения:\n{e}")
+        log.exception("Ошибка в handle_voice: %s", e)
+        await message.answer("Не получилось обработать голосовое, попробуй ещё раз чуть позже.")
 
 
 @dp.message(F.photo)
@@ -702,9 +715,9 @@ async def handle_photo(message: types.Message):
                     "type": "image_url",
                     "image_url": {
                         "url": f"data:image/jpeg;base64,{image_base64}"
-                    }
-                }
-            ]
+                    },
+                },
+            ],
         }
 
         system_prompt = build_system_prompt(user_id)
@@ -714,19 +727,20 @@ async def handle_photo(message: types.Message):
             model=VISION_MODEL_NAME,
             messages=messages_payload,
             temperature=0.7,
-            max_tokens=2048
+            max_tokens=2048,
         )
 
         reply_text = response.choices[0].message.content
 
         user_histories[user_id].append({"role": "user", "content": f"[Пользователь отправил фото]: {caption_text}"})
         user_histories[user_id].append({"role": "assistant", "content": reply_text})
+        trim_history(user_id)
 
-        for i in range(0, len(reply_text), 4000):
-            await message.answer(reply_text[i:i + 4000])
+        await send_long_text(message, reply_text)
 
     except Exception as e:
-        await message.answer(f"Произошла ошибка при обработке картинки:\n{e}")
+        log.exception("Ошибка в handle_photo: %s", e)
+        await message.answer("Не получилось обработать картинку, попробуй ещё раз чуть позже.")
 
 
 @dp.message(F.text)
@@ -744,19 +758,6 @@ async def handle_message(message: types.Message):
     text_stripped = message.text.strip()
     text_lower = text_stripped.lower()
 
-    # Быстрый запуск генерации картинки по естественным фразам ("нарисуй ...", "сгенерируй картинку ...")
-    draw_match = re.match(r"^(?:нарисуй|сгенерируй картинку|сгенерируй изображение|создай картинку)\s+(.+)", text_lower)
-    if draw_match:
-        prompt_text = text_stripped.split(maxsplit=1)[1]
-        await bot.send_chat_action(chat_id=message.chat.id, action="upload_photo")
-        img_bytes = await generate_image_bytes(prompt_text)
-        if img_bytes:
-            photo_file = BufferedInputFile(img_bytes, filename="teleai_image.jpg")
-            await message.answer_photo(photo=photo_file, caption=f"🎨 Готово по запросу: «{prompt_text}»")
-        else:
-            await message.answer("Не удалось сгенерировать картинку, попробуй ещё раз через минуту!")
-        return
-
     if user_id not in user_histories:
         user_histories[user_id] = []
 
@@ -768,12 +769,15 @@ async def handle_message(message: types.Message):
     if "погод" in text_lower:
         city_name = extract_city_from_weather_query(text_stripped)
         if city_name:
-            live_weather = await fetch_weather_by_city(city_name)
+            live_weather = await fetch_weather_for_query(city_name)
             if live_weather:
                 extra_context = f"\n[Актуальная сводка погоды для ответа пользователю:\n{live_weather}]"
 
     # 2. Если погода не подошла, проверяем триггеры поиска в интернете
-    search_triggers = ("найди в интернете", "поищи в интернете", "погугли", "последние новости", "курс доллара", "курс евро", "что нового")
+    search_triggers = (
+        "найди в интернете", "поищи в интернете", "погугли",
+        "последние новости", "курс доллара", "курс евро", "что нового",
+    )
     if not extra_context and any(trigger in text_lower for trigger in search_triggers):
         web_results = await search_web(text_stripped)
         if web_results:
@@ -784,6 +788,7 @@ async def handle_message(message: types.Message):
     system_prompt = build_system_prompt(user_id)
 
     user_histories[user_id].append({"role": "user", "content": text_stripped + extra_context})
+    trim_history(user_id)
     messages_payload = [system_prompt] + user_histories[user_id][-12:]
 
     try:
@@ -791,24 +796,25 @@ async def handle_message(message: types.Message):
             model=selected_text_model,
             messages=messages_payload,
             temperature=0.7,
-            max_tokens=2048
+            max_tokens=2048,
         )
 
         reply_text = response.choices[0].message.content
         user_histories[user_id].append({"role": "assistant", "content": reply_text})
+        trim_history(user_id)
 
-        for i in range(0, len(reply_text), 4000):
-            await message.answer(reply_text[i:i + 4000])
+        await send_long_text(message, reply_text)
 
     except Exception as e:
-        await message.answer(f"Произошла ошибка при генерации ответа:\n{e}")
+        log.exception("Ошибка в handle_message: %s", e)
+        await message.answer("Произошла ошибка при генерации ответа, попробуй ещё раз чуть позже.")
 
 
 async def health_check(request):
     return web.Response(text="TeleAI is running!")
 
 
-async def start_web_server():
+async def start_web_server() -> web.AppRunner:
     app = web.Application()
     app.router.add_get("/", health_check)
     runner = web.AppRunner(app)
@@ -816,12 +822,17 @@ async def start_web_server():
     port = int(os.environ.get("PORT", 8080))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
+    return runner
 
 
 async def main():
-    await start_web_server()
+    runner = await start_web_server()
     print(f"Сервер TeleAI запущен! Лимит: {MAX_MESSAGES_PER_USER_HOUR} сообщ./час")
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await runner.cleanup()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
