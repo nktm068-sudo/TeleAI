@@ -7,6 +7,7 @@ import os
 import re
 import time
 from collections import deque
+from datetime import datetime
 from urllib.parse import quote
 
 import aiohttp
@@ -131,12 +132,11 @@ async def translate_text(text: str, source_lang: str = "en", target_lang: str = 
             async with session.get(base_url, params=params, timeout=10) as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    # Структура ответа Google API: data[0][0][0]
                     if data and isinstance(data, list) and data[0] and data[0][0]:
                         return data[0][0][0]
     except Exception as e:
         log.warning(f"Ошибка Google Translate: {e}")
-    return text  # Если не перевелось, возвращаем оригинал
+    return text
 
 
 async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в указанной точке") -> str:
@@ -194,12 +194,10 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                     feels = curr.get("FeelsLikeC")
                     wind_ms = round(float(curr.get("windspeedKmph", 0)) / 3.6, 1)
                     
-                    # Пытаемся взять готовый русский перевод
                     desc_list = curr.get("lang_ru")
                     if desc_list and isinstance(desc_list, list):
                         desc = desc_list[0].get("value", "переменная погода")
                     else:
-                        # Если русского нет, берем английский и переводим через Google
                         eng_desc_list = curr.get("weatherDesc")
                         eng_desc = eng_desc_list[0].get("value", "") if eng_desc_list else ""
                         desc = await translate_text(eng_desc, "en", "ru") if eng_desc else "переменная погода"
@@ -216,7 +214,6 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                         t_max = weather_days[1].get("maxtempC")
                         t_min = weather_days[1].get("mintempC")
                         
-                        # Переводим описание на завтра
                         tomorrow_desc_list = weather_days[1].get("lang_ru")
                         if tomorrow_desc_list and isinstance(tomorrow_desc_list, list):
                             tomorrow_desc = tomorrow_desc_list[0].get("value", "")
@@ -236,7 +233,7 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
         log.warning(f"wttr.in упал по таймауту или ошибке: {e}")
 
     log.error(f"Все погодные API упали для {place_label}")
-    return "" # Возвращаем пустоту, чтобы сработал резервный поиск
+    return ""
 
 
 async def fetch_weather_by_city(city_name: str) -> str | None:
@@ -361,7 +358,7 @@ def get_user_config(user_id: int) -> dict:
 
 
 def build_system_prompt(user_id: int) -> dict:
-    """Формирует системный промпт без лишней лирики."""
+    """Формирует системный промпт без лишней лирики, но с актуальной датой."""
     cfg = get_user_config(user_id)
     name = cfg["name"]
     gender = cfg["gender"]
@@ -383,14 +380,20 @@ def build_system_prompt(user_id: int) -> dict:
     else:
         style_rules = "Отвечай чётко, по делу и на языке пользователя. "
 
+    now = datetime.now()
+    months = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+    current_date_str = f"{now.day} {months[now.month - 1]} {now.year} года"
+
     return {
         "role": "system",
         "content": (
+            f"Сегодняшняя дата: {current_date_str}. "
             f"{persona_text} "
             "Ты умный и полезный ИИ-ассистент в Telegram. Ты умеешь работать с текстом, картинками, голосовыми сообщениями, поиском в интернете и погодой. "
             "СТРОГОЕ ПРАВИЛО: никогда не упоминай, на какой языковой модели ты работаешь, "
             "не называй OpenAI, GPT, OSS, Qwen, Whisper, Groq или любые технические названия моделей и провайдеров. "
             f"Если спросят, кто ты или на чём работаешь — отвечай только, что ты {name}. "
+            f"ВАЖНО: Если ты используешь результаты поиска в интернете, игнорируй даты из этих текстов, если они отличаются от сегодняшней. Всегда считай, что сегодня {current_date_str}. "
             f"{style_rules}"
         ),
     }
@@ -656,7 +659,10 @@ async def handle_location(message: types.Message):
 
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
     weather_report = await fetch_weather_by_coords(lat, lon, place_label="по геолокации")
-    await message.answer(weather_report)
+    if weather_report:
+        await message.answer(weather_report)
+    else:
+        await message.answer("Не удалось получить данные о погоде для вашей геолокации.")
 
 
 @dp.message(F.voice | F.audio)
@@ -798,9 +804,10 @@ async def handle_message(message: types.Message):
             if live_weather:
                 extra_context = f"\n[Актуальная сводка погоды для ответа пользователю:\n{live_weather}]"
             else:
-                # Если API упали, ищем погоду через поисковик
-                log.info(f"API погоды не ответили, ищу через поиск: {city_name}")
-                web_weather = await search_web(f"погода в {city_name} на завтра")
+                # Если API упали, ищем погоду через поисковик с текущим годом
+                current_year = datetime.now().year
+                log.info(f"API погоды не ответили, ищу через поиск: {city_name} ({current_year})")
+                web_weather = await search_web(f"погода в {city_name} точный прогноз на завтра {current_year}")
                 if web_weather:
                     extra_context = f"\n[Данные о погоде из поиска:\n{web_weather}]"
 
