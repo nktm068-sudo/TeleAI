@@ -52,7 +52,7 @@ MODEL_URL = fix_url("https : // api . groq . com / openai / v1")
 
 MAX_MESSAGES_PER_USER_HOUR = 200
 WINDOW_SECONDS = 3600
-MAX_HISTORY_ITEMS = 40  # сколько сообщений хранить в памяти на юзера
+MAX_HISTORY_ITEMS = 40
 
 DEFAULT_SETTINGS = {
     "name": "TeleAI",
@@ -133,7 +133,7 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                     desc = WEATHER_DESCRIPTIONS.get(code, "переменная погода")
 
                     report = (
-                        f"❄️ Погода ({place_label}) прямо сейчас:\n"
+                        f"Погода ({place_label}) прямо сейчас:\n"
                         f"• На улице: {desc}\n"
                         f"• Температура: {temp} °C (ощущается как {feels_like} °C)\n"
                         f"• Ветер: {wind_ms} м/с"
@@ -144,16 +144,15 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                     min_temps = daily.get("temperature_2m_min", [])
                     daily_codes = daily.get("weather_code", [])
                     if len(max_temps) >= 2 and len(min_temps) >= 2:
-                        tomorrow_desc = WEATHER_DESCRIPTIONS.get(daily_codes[1], "зимняя погода")
+                        tomorrow_desc = WEATHER_DESCRIPTIONS.get(daily_codes[1], "переменная погода")
                         report += (
-                            f"\n\n📅 Прогноз на завтра:\n"
+                            f"\n\nПрогноз на завтра:\n"
                             f"• Днём: до {max_temps[1]} °C, ночью: до {min_temps[1]} °C ({tomorrow_desc})"
                         )
                     return report
     except Exception as e:
         log.warning("Open-Meteo упал (%s,%s): %s", lat, lon, e)
 
-    # Запасной канал через wttr.in, если первый сервис временно недоступен
     wttr_url = fix_url(f"https : // wttr . in / {lat},{lon}?format=j1&lang=ru")
     try:
         async with aiohttp.ClientSession() as session:
@@ -164,11 +163,11 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                     temp = curr.get("temp_C")
                     feels = curr.get("FeelsLikeC")
                     wind_ms = round(float(curr.get("windspeedKmph", 0)) / 3.6, 1)
-                    desc_list = curr.get("lang_ru") or curr.get("weatherDesc") or [{"value": "зимняя погода"}]
+                    desc_list = curr.get("lang_ru") or curr.get("weatherDesc") or [{"value": "переменная погода"}]
                     desc = desc_list[0].get("value", "")
 
                     report = (
-                        f"❄️ Погода ({place_label}) прямо сейчас:\n"
+                        f"Погода ({place_label}) прямо сейчас:\n"
                         f"• На улице: {desc}\n"
                         f"• Температура: {temp} °C (ощущается как {feels} °C)\n"
                         f"• Ветер: {wind_ms} м/с"
@@ -177,7 +176,7 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                     if len(weather_days) >= 2:
                         t_max = weather_days[1].get("maxtempC")
                         t_min = weather_days[1].get("mintempC")
-                        report += f"\n\n📅 Прогноз на завтра:\n• Днём: до {t_max} °C, ночью: до {t_min} °C"
+                        report += f"\n\nПрогноз на завтра:\n• Днём: до {t_max} °C, ночью: до {t_min} °C"
                     return report
     except Exception as e:
         log.warning("wttr.in упал (%s,%s): %s", lat, lon, e)
@@ -222,7 +221,6 @@ def _build_city_candidates(candidate: str) -> list[str]:
         return []
 
     variants: list[str] = [candidate]
-
     suffixes = (
         "ами", "ями", "ого", "его", "ому", "ему",
         "ой", "ей", "ах", "ях", "ом", "ем", "ам", "ям",
@@ -256,16 +254,27 @@ async def fetch_weather_for_query(raw_city: str) -> str | None:
 
 
 def extract_city_from_weather_query(text: str) -> str | None:
-    """Пытается вытащить название города из вопроса о погоде."""
+    """Вытаскивает название города из вопроса о погоде."""
     clean = re.sub(r"[?!.,;:()\"«»]", " ", text.strip())
+    
+    # Ищем паттерн "погода в <Город>"
     match = re.search(
-        r"погод[аеуы]\s+(?:в|во|для|по)?\s*([А-Яа-яA-Za-z\-]+(?:\s+[А-Яа-яA-Za-z\-]+)?)",
+        r"погод[аеуы]\s+(?:в|во|для|по)\s+([А-Яа-яA-Za-z\-]+(?:\s+[А-Яа-яA-Za-z\-]+)?)",
         clean,
         re.IGNORECASE,
     )
+    if not match:
+        # Если предлога нет, ищем просто "погода <Город>"
+        match = re.search(
+            r"погод[аеуы]\s+([А-Яа-яA-Za-z\-]+(?:\s+[А-Яа-яA-Za-z\-]+)?)",
+            clean,
+            re.IGNORECASE,
+        )
+        
     if match:
         candidate = match.group(1).strip()
-        stop_words = {"сейчас", "сегодня", "завтра", "утром", "вечером", "ночью", "городе", "этом"}
+        # Отсекаем лишние слова, которые не являются городом
+        stop_words = {"сейчас", "сегодня", "завтра", "утром", "вечером", "ночью", "городе", "этом", "какая", "какой"}
         if candidate.lower() not in stop_words:
             return candidate
     return None
@@ -294,14 +303,13 @@ async def search_web(query: str) -> str:
 
 
 def get_user_config(user_id: int) -> dict:
-    """Возвращает настройки конкретного пользователя (или создаёт стандартные)."""
     if user_id not in user_settings:
         user_settings[user_id] = dict(DEFAULT_SETTINGS)
     return user_settings[user_id]
 
 
 def build_system_prompt(user_id: int) -> dict:
-    """Формирует системный промпт на основе персональных настроек пользователя и системного новогоднего характера."""
+    """Формирует системный промпт без лишней лирики."""
     cfg = get_user_config(user_id)
     name = cfg["name"]
     gender = cfg["gender"]
@@ -315,15 +323,9 @@ def build_system_prompt(user_id: int) -> dict:
 
     persona_text = " ".join(persona_parts)
 
-    system_mood_rule = (
-        "У тебя тёплый, весёлый и праздничный новогодний характер! "
-        "Создавай уютную зимнюю атмосферу в диалоге, радуйся приближению Нового года, "
-        "иногда уместно упоминай снег, гирлянды, мандарины и новогоднее чудо, но оставайся полезным и точным помощником. "
-    )
-
     if cfg.get("clean_ru_no_latex", True):
         style_rules = (
-            "Отвечай исключительно на грамотном, естественном русском языке, избегай дословного машинного перевода терминов с английского. "
+            "Отвечай исключительно на грамотном, естественном русском языке. "
             "Не используй LaTeX-разметку (символы $, \\(, \\), \\frac и т.д.) — пиши математические формулы простым текстом или стандартными символами (например, 10^20, 1/2, x^2). "
         )
     else:
@@ -332,8 +334,8 @@ def build_system_prompt(user_id: int) -> dict:
     return {
         "role": "system",
         "content": (
-            f"{persona_text} {system_mood_rule} "
-            "Ты умный ИИ-ассистент в Telegram, который умеет работать с текстом, картинками, голосовыми сообщениями, поиском в интернете и погодой. "
+            f"{persona_text} "
+            "Ты умный и полезный ИИ-ассистент в Telegram. Ты умеешь работать с текстом, картинками, голосовыми сообщениями, поиском в интернете и погодой. "
             "СТРОГОЕ ПРАВИЛО: никогда не упоминай, на какой языковой модели ты работаешь, "
             "не называй OpenAI, GPT, OSS, Qwen, Whisper, Groq или любые технические названия моделей и провайдеров. "
             f"Если спросят, кто ты или на чём работаешь — отвечай только, что ты {name}. "
@@ -343,7 +345,6 @@ def build_system_prompt(user_id: int) -> dict:
 
 
 def get_settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    """Создаёт кнопки меню настроек."""
     cfg = get_user_config(user_id)
     model_label = AVAILABLE_TEXT_MODELS[cfg["model_key"]][0]
     ru_mode_label = "Вкл" if cfg.get("clean_ru_no_latex", True) else "Выкл"
@@ -377,36 +378,28 @@ def get_settings_text(user_id: int) -> str:
 
 
 def can_user_send_message(user_id: int, consume: bool = True) -> tuple[bool, int]:
-    """Sliding-window rate-limit. consume=False — только проверка без списания."""
     now = time.time()
-
     if user_id not in user_requests:
         user_requests[user_id] = deque()
-
     timestamps = user_requests[user_id]
-
     while timestamps and now - timestamps[0] > WINDOW_SECONDS:
         timestamps.popleft()
-
     if len(timestamps) >= MAX_MESSAGES_PER_USER_HOUR:
         wait_seconds = int(WINDOW_SECONDS - (now - timestamps[0])) + 1
         wait_minutes = max(1, (wait_seconds + 59) // 60)
         return False, wait_minutes
-
     if consume:
         timestamps.append(now)
     return True, 0
 
 
 def trim_history(user_id: int) -> None:
-    """Обрезает историю пользователя, чтобы не росла бесконечно."""
     history = user_histories.get(user_id)
     if history and len(history) > MAX_HISTORY_ITEMS:
         user_histories[user_id] = history[-MAX_HISTORY_ITEMS:]
 
 
 async def send_long_text(message: types.Message, text: str) -> None:
-    """Шлёт длинный текст кусками по 4000 символов с HTML-безопасностью."""
     safe = html.escape(text)
     for i in range(0, len(safe), 4000):
         await message.answer(safe[i:i + 4000], parse_mode="HTML")
@@ -419,10 +412,10 @@ async def cmd_start(message: types.Message, state: FSMContext):
     user_histories[user_id] = []
     cfg = get_user_config(user_id)
     await message.answer(
-        f"🎄 Привет! Я {html.escape(cfg['name'])}!\n"
+        f"Привет! Я {html.escape(cfg['name'])}.\n"
         "Пиши любой вопрос, записывай голосовое, скидывай картинку или отправь геопозицию.\n\n"
         "Команды:\n"
-        "/search [запрос] — найти свежую информацию в интернете\n"
+        "/search [запрос] — найти информацию в интернете\n"
         "/settings — настроить имя, пол, возраст, модель и стиль речи\n"
         "/clear — сбросить память диалога"
     )
@@ -433,7 +426,7 @@ async def cmd_clear(message: types.Message, state: FSMContext):
     await state.clear()
     user_id = message.from_user.id
     user_histories[user_id] = []
-    await message.answer("❄️ Память диалога очищена! О чём поговорим дальше?")
+    await message.answer("Память диалога очищена.")
 
 
 @dp.message(Command("settings"))
@@ -461,10 +454,7 @@ async def cmd_search(message: types.Message):
 
     allowed, wait_minutes = can_user_send_message(user_id)
     if not allowed:
-        await message.answer(
-            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
-            f"Попробуй снова примерно через {wait_minutes} мин."
-        )
+        await message.answer(f"Лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час) исчерпан. Попробуй через {wait_minutes} мин.")
         return
 
     query = parts[1].strip()
@@ -472,7 +462,7 @@ async def cmd_search(message: types.Message):
 
     search_results = await search_web(query)
     if not search_results:
-        await message.answer("По этому запросу в интернете ничего не нашлось. Попробуй переформулировать вопрос.")
+        await message.answer("По этому запросу ничего не нашлось.")
         return
 
     if user_id not in user_histories:
@@ -484,8 +474,8 @@ async def cmd_search(message: types.Message):
 
     augmented_prompt = (
         f"Запрос пользователя: {query}\n\n"
-        f"[Свежие результаты поиска в интернете:\n{search_results}]\n\n"
-        "Ответь пользователю на основе этих данных из интернета."
+        f"[Результаты поиска в интернете:\n{search_results}]\n\n"
+        "Ответь пользователю на основе этих данных."
     )
     user_histories[user_id].append({"role": "user", "content": augmented_prompt})
     trim_history(user_id)
@@ -504,13 +494,13 @@ async def cmd_search(message: types.Message):
         await send_long_text(message, reply_text)
     except Exception as e:
         log.exception("Ошибка в /search: %s", e)
-        await message.answer("Не получилось обработать поиск, попробуй ещё раз чуть позже.")
+        await message.answer("Не получилось обработать поиск.")
 
 
 @dp.callback_query(F.data == "set_name")
 async def cb_set_name(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(SettingsStates.waiting_for_name)
-    await callback.message.answer("Напиши новое имя для бота (например: Алиса, Снегурочка или TeleAI):")
+    await callback.message.answer("Напиши новое имя для бота:")
     await callback.answer()
 
 
@@ -521,7 +511,7 @@ async def process_new_name(message: types.Message, state: FSMContext):
     cfg["name"] = message.text.strip()[:30] or "TeleAI"
     await state.clear()
     await message.answer(
-        f"Готово! Теперь меня зовут <b>{html.escape(cfg['name'])}</b>.\n\n" + get_settings_text(user_id),
+        f"Готово. Теперь меня зовут <b>{html.escape(cfg['name'])}</b>.\n\n" + get_settings_text(user_id),
         reply_markup=get_settings_keyboard(user_id),
         parse_mode="HTML",
     )
@@ -530,21 +520,21 @@ async def process_new_name(message: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "set_age")
 async def cb_set_age(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(SettingsStates.waiting_for_age)
-    await callback.message.answer("Напиши, сколько лет должно быть боту (числом, например: 9):")
+    await callback.message.answer("Напиши, сколько лет должно быть боту (числом):")
     await callback.answer()
 
 
 @dp.message(SettingsStates.waiting_for_age, F.text)
 async def process_new_age(message: types.Message, state: FSMContext):
     if not message.text.strip().isdigit():
-        await message.answer("Введи возраст просто числом (например, 9 или 25):")
+        await message.answer("Введи возраст числом.")
         return
     user_id = message.from_user.id
     cfg = get_user_config(user_id)
     cfg["age"] = message.text.strip()[:3]
     await state.clear()
     await message.answer(
-        "Возраст обновлён!\n\n" + get_settings_text(user_id),
+        "Возраст обновлён.\n\n" + get_settings_text(user_id),
         reply_markup=get_settings_keyboard(user_id),
         parse_mode="HTML",
     )
@@ -560,7 +550,7 @@ async def cb_set_gender(callback: types.CallbackQuery):
         reply_markup=get_settings_keyboard(user_id),
         parse_mode="HTML",
     )
-    await callback.answer("Пол обновлён!")
+    await callback.answer("Пол обновлён.")
 
 
 @dp.callback_query(F.data == "toggle_model")
@@ -573,7 +563,7 @@ async def cb_toggle_model(callback: types.CallbackQuery):
         reply_markup=get_settings_keyboard(user_id),
         parse_mode="HTML",
     )
-    await callback.answer("Текстовая модель переключена!")
+    await callback.answer("Модель переключена.")
 
 
 @dp.callback_query(F.data == "toggle_ru_mode")
@@ -586,7 +576,7 @@ async def cb_toggle_ru_mode(callback: types.CallbackQuery):
         reply_markup=get_settings_keyboard(user_id),
         parse_mode="HTML",
     )
-    await callback.answer("Режим языка и формул переключён!")
+    await callback.answer("Режим переключён.")
 
 
 @dp.callback_query(F.data == "reset_settings")
@@ -598,40 +588,31 @@ async def cb_reset_settings(callback: types.CallbackQuery):
         reply_markup=get_settings_keyboard(user_id),
         parse_mode="HTML",
     )
-    await callback.answer("Настройки сброшены!")
+    await callback.answer("Настройки сброшены.")
 
 
 @dp.message(F.location)
 async def handle_location(message: types.Message):
-    """Показывает актуальную погоду для любой отправленной геолокации."""
     user_id = message.from_user.id
     allowed, wait_minutes = can_user_send_message(user_id)
     if not allowed:
-        await message.answer(
-            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
-            f"Попробуй снова примерно через {wait_minutes} мин."
-        )
+        await message.answer(f"Лимит исчерпан. Попробуй через {wait_minutes} мин.")
         return
 
     lat = message.location.latitude
     lon = message.location.longitude
 
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
-    weather_report = await fetch_weather_by_coords(lat, lon, place_label="по твоей геолокации")
+    weather_report = await fetch_weather_by_coords(lat, lon, place_label="по геолокации")
     await message.answer(weather_report)
 
 
 @dp.message(F.voice | F.audio)
 async def handle_voice(message: types.Message):
-    """Распознаёт голосовые сообщения в текст и отвечает на них."""
     user_id = message.from_user.id
-
     allowed, wait_minutes = can_user_send_message(user_id)
     if not allowed:
-        await message.answer(
-            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
-            f"Попробуй снова примерно через {wait_minutes} мин."
-        )
+        await message.answer(f"Лимит исчерпан. Попробуй через {wait_minutes} мин.")
         return
 
     if user_id not in user_histories:
@@ -654,7 +635,7 @@ async def handle_voice(message: types.Message):
         recognized_text = transcription.text.strip()
 
         if not recognized_text:
-            await message.answer("Не удалось разобрать слова в голосовом сообщении. Попробуй записать ещё раз.")
+            await message.answer("Не удалось разобрать слова. Попробуй еще раз.")
             return
 
         cfg = get_user_config(user_id)
@@ -679,19 +660,15 @@ async def handle_voice(message: types.Message):
 
     except Exception as e:
         log.exception("Ошибка в handle_voice: %s", e)
-        await message.answer("Не получилось обработать голосовое, попробуй ещё раз чуть позже.")
+        await message.answer("Не получилось обработать голосовое сообщение.")
 
 
 @dp.message(F.photo)
 async def handle_photo(message: types.Message):
     user_id = message.from_user.id
-
     allowed, wait_minutes = can_user_send_message(user_id)
     if not allowed:
-        await message.answer(
-            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
-            f"Попробуй снова примерно через {wait_minutes} мин."
-        )
+        await message.answer(f"Лимит исчерпан. Попробуй через {wait_minutes} мин.")
         return
 
     if user_id not in user_histories:
@@ -732,7 +709,7 @@ async def handle_photo(message: types.Message):
 
         reply_text = response.choices[0].message.content
 
-        user_histories[user_id].append({"role": "user", "content": f"[Пользователь отправил фото]: {caption_text}"})
+        user_histories[user_id].append({"role": "user", "content": f"[Фото]: {caption_text}"})
         user_histories[user_id].append({"role": "assistant", "content": reply_text})
         trim_history(user_id)
 
@@ -740,19 +717,15 @@ async def handle_photo(message: types.Message):
 
     except Exception as e:
         log.exception("Ошибка в handle_photo: %s", e)
-        await message.answer("Не получилось обработать картинку, попробуй ещё раз чуть позже.")
+        await message.answer("Не получилось обработать картинку.")
 
 
 @dp.message(F.text)
 async def handle_message(message: types.Message):
     user_id = message.from_user.id
-
     allowed, wait_minutes = can_user_send_message(user_id)
     if not allowed:
-        await message.answer(
-            f"Ты исчерпал свой персональный лимит ({MAX_MESSAGES_PER_USER_HOUR} сообщений в час). "
-            f"Попробуй снова примерно через {wait_minutes} мин."
-        )
+        await message.answer(f"Лимит исчерпан. Попробуй через {wait_minutes} мин.")
         return
 
     text_stripped = message.text.strip()
@@ -765,7 +738,6 @@ async def handle_message(message: types.Message):
 
     extra_context = ""
 
-    # 1. Проверяем, не спрашивает ли пользователь погоду
     if "погод" in text_lower:
         city_name = extract_city_from_weather_query(text_stripped)
         if city_name:
@@ -773,7 +745,6 @@ async def handle_message(message: types.Message):
             if live_weather:
                 extra_context = f"\n[Актуальная сводка погоды для ответа пользователю:\n{live_weather}]"
 
-    # 2. Если погода не подошла, проверяем триггеры поиска в интернете
     search_triggers = (
         "найди в интернете", "поищи в интернете", "погугли",
         "последние новости", "курс доллара", "курс евро", "что нового",
@@ -781,7 +752,7 @@ async def handle_message(message: types.Message):
     if not extra_context and any(trigger in text_lower for trigger in search_triggers):
         web_results = await search_web(text_stripped)
         if web_results:
-            extra_context = f"\n[Свежие результаты поиска в интернете:\n{web_results}]"
+            extra_context = f"\n[Результаты поиска в интернете:\n{web_results}]"
 
     cfg = get_user_config(user_id)
     selected_text_model = AVAILABLE_TEXT_MODELS[cfg["model_key"]][1]
@@ -807,7 +778,7 @@ async def handle_message(message: types.Message):
 
     except Exception as e:
         log.exception("Ошибка в handle_message: %s", e)
-        await message.answer("Произошла ошибка при генерации ответа, попробуй ещё раз чуть позже.")
+        await message.answer("Произошла ошибка при генерации ответа.")
 
 
 async def health_check(request):
