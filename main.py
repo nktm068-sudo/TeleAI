@@ -193,7 +193,7 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                     temp = curr.get("temp_C")
                     feels = curr.get("FeelsLikeC")
                     wind_ms = round(float(curr.get("windspeedKmph", 0)) / 3.6, 1)
-                    
+
                     desc_list = curr.get("lang_ru")
                     if desc_list and isinstance(desc_list, list):
                         desc = desc_list[0].get("value", "переменная погода")
@@ -208,12 +208,12 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                         f"• Температура: {temp} °C (ощущается как {feels} °C)\n"
                         f"• Ветер: {wind_ms} м/с"
                     )
-                    
+
                     weather_days = w_data.get("weather", [])
                     if len(weather_days) >= 2:
                         t_max = weather_days[1].get("maxtempC")
                         t_min = weather_days[1].get("mintempC")
-                        
+
                         tomorrow_desc_list = weather_days[1].get("lang_ru")
                         if tomorrow_desc_list and isinstance(tomorrow_desc_list, list):
                             tomorrow_desc = tomorrow_desc_list[0].get("value", "")
@@ -225,7 +225,7 @@ async def fetch_weather_by_coords(lat: float, lon: float, place_label: str = "в
                         report += f"\n\nПрогноз на завтра:\n• Днём: до {t_max} °C, ночью: до {t_min} °C"
                         if tomorrow_desc:
                             report += f" ({tomorrow_desc})"
-                            
+
                     return report
                 else:
                     log.warning(f"wttr.in вернул статус {resp.status}")
@@ -266,34 +266,177 @@ async def fetch_weather_by_city(city_name: str) -> str | None:
         return None
 
 
+# ---------------------------------------------------------------------------
+# УЛУЧШЕНИЕ №4: умное извлечение города из запроса о погоде
+# ---------------------------------------------------------------------------
+
+# Слова-«шум», которые не могут быть названием города.
+WEATHER_STOP_WORDS = {
+    # временные маркеры
+    "сейчас", "сегодня", "завтра", "послезавтра", "вчера", "утром", "днём", "днем",
+    "вечером", "ночью", "завтрашний", "сегодняшний", "текущая", "текущий",
+    # общие слова
+    "городе", "город", "этом", "этой", "этот", "какая", "какой", "какое", "каков",
+    "погода", "погоду", "погоде", "погоды", "погодка", "прогноз", "температура",
+    "температуру", "градусы", "градусов", "на", "в", "во", "для", "по", "с", "со",
+    "и", "а", "ли", "же", "бы", "у", "к", "ко", "о", "об", "обо", "при", "про",
+    "расскажи", "скажи", "подскажи", "покажи", "как", "что", "где", "сколько",
+    "будет", "будет ли", "стоит", "ожидается", "можно", "мне", "нам", "тебе",
+    "пожалуйста", "плиз", "плииз", "плизки", "плизз",
+    # англ.
+    "weather", "forecast", "today", "tomorrow", "now", "please", "the", "in", "at",
+}
+
+# Предлоги, которые могут стоять перед городом.
+CITY_PREPOSITIONS = {"в", "во", "для", "по", "около", "возле", "рядом", "окрестностях", "районе"}
+
+
+def _clean_weather_query(text: str) -> str:
+    """Убирает пунктуацию и нормализует пробелы."""
+    clean = re.sub(r"[?!.,;:()\"«»…\-–—]", " ", text)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean
+
+
+def _is_probable_city(word: str) -> bool:
+    """Проверяет, может ли слово быть частью названия города."""
+    if not word:
+        return False
+    low = word.lower()
+    if low in WEATHER_STOP_WORDS:
+        return False
+    if low in CITY_PREPOSITIONS:
+        return False
+    # минимум 2 буквы
+    if len(low) < 2:
+        return False
+    return True
+
+
+def _strip_case_suffix(word: str) -> str:
+    """Грубо отсекает падежное окончание, чтобы геокодер нашёл город."""
+    suffixes = (
+        "ами", "ями", "ого", "его", "ому", "ему", "ыми", "ими",
+        "ой", "ей", "ах", "ях", "ом", "ем", "ам", "ям", "ии", "ию",
+        "а", "я", "е", "и", "у", "ю", "ы", "о", "ь",
+    )
+    low = word.lower()
+    for suffix in suffixes:
+        if low.endswith(suffix) and len(low) - len(suffix) >= 3:
+            return word[: -len(suffix)]
+    return word
+
+
 def _build_city_candidates(candidate: str) -> list[str]:
     """Генерирует возможные варианты названия города (падежи и т.п.)."""
     candidate = candidate.strip()
     if not candidate:
         return []
 
-    variants: list[str] = [candidate]
-    suffixes = (
-        "ами", "ями", "ого", "его", "ому", "ему",
-        "ой", "ей", "ах", "ях", "ом", "ем", "ам", "ям",
-        "а", "я", "е", "и", "у", "ю", "ы", "о",
-    )
-    lower = candidate.lower()
-    for suffix in suffixes:
-        if lower.endswith(suffix) and len(lower) - len(suffix) >= 3:
-            base = candidate[: -len(suffix)]
-            if base.lower() != candidate.lower():
-                variants.append(base)
-                break
+    # Разбиваем на слова — название может быть многословным.
+    parts = [p for p in candidate.split() if p]
 
+    variants: list[str] = []
+    # 1. Полное название как есть.
+    variants.append(" ".join(parts))
+    # 2. Полное название с отсечённым окончанием у последнего слова.
+    if parts:
+        stripped_last = _strip_case_suffix(parts[-1])
+        if stripped_last != parts[-1]:
+            variants.append(" ".join(parts[:-1] + [stripped_last]))
+    # 3. Только первое слово (для случаев «Москва река» и т.п.).
+    if len(parts) > 1:
+        variants.append(parts[0])
+        stripped_first = _strip_case_suffix(parts[0])
+        if stripped_first != parts[0]:
+            variants.append(stripped_first)
+    # 4. Отсечение окончания у первого слова (если однословное).
+    if len(parts) == 1:
+        stripped = _strip_case_suffix(parts[0])
+        if stripped != parts[0]:
+            variants.append(stripped)
+
+    # Дедупликация с сохранением порядка.
     seen = set()
     result = []
     for v in variants:
-        key = v.lower()
-        if key not in seen:
+        key = v.lower().strip()
+        if key and key not in seen:
             seen.add(key)
-            result.append(v)
+            result.append(v.strip())
     return result
+
+
+def extract_city_from_weather_query(text: str) -> str | None:
+    """
+    Вытаскивает название города из вопроса о погоде.
+
+    Поддерживает:
+      • «какая погода в Москве завтра?»
+      • «погода Москва»
+      • «узнай погоду в Нижнем Новгороде»
+      • «погода в Санкт-Петербурге на сегодня»
+      • «what is the weather in London»
+    """
+    if not text:
+        return None
+
+    clean = _clean_weather_query(text)
+    if not clean:
+        return None
+
+    # 1. Явный шаблон: «погода/прогноз ... (в|во|для|по|около) <город>».
+    prep_pattern = re.compile(
+        r"(?:погод\w*|прогноз\w*)[^.!?]{0,40}?\b(в|во|для|по|около|возле|рядом\s+с)\b\s+([А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z\-]+(?:\s+[А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z\-]+){0,3})",
+        re.IGNORECASE,
+    )
+    m = prep_pattern.search(clean)
+    if m:
+        candidate = m.group(2).strip()
+        words = [w for w in candidate.split() if _is_probable_city(w)]
+        if words:
+            return " ".join(words)
+
+    # 2. Шаблон без предлога: «погода Москва», «прогноз Москва завтра».
+    no_prep_pattern = re.compile(
+        r"(?:погод\w*|прогноз\w*)\s+([А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z\-]+(?:\s+[А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z\-]+){0,3})",
+        re.IGNORECASE,
+    )
+    m = no_prep_pattern.search(clean)
+    if m:
+        candidate = m.group(1).strip()
+        words = [w for w in candidate.split() if _is_probable_city(w)]
+        if words:
+            return " ".join(words)
+
+    # 3. Английский вариант: «weather in London».
+    en_pattern = re.compile(
+        r"weather\s+(?:in|at|for)\s+([A-Za-z][A-Za-z\-]+(?:\s+[A-Za-z][A-Za-z\-]+){0,3})",
+        re.IGNORECASE,
+    )
+    m = en_pattern.search(clean)
+    if m:
+        candidate = m.group(1).strip()
+        words = [w for w in candidate.split() if _is_probable_city(w)]
+        if words:
+            return " ".join(words)
+
+    # 4. Фолбэк: если в тексте есть слово «погода», но город не распознан —
+    #    пробуем взять первое «похожее на город» слово, кроме служебных.
+    if re.search(r"погод", clean, re.IGNORECASE):
+        words = [w for w in clean.split() if _is_probable_city(w)]
+        # Отфильтровываем слова, начинающиеся с маленькой буквы посреди фразы —
+        # маловероятно, что это имя собственное.
+        proper = [w for w in words if w[:1].isupper() or w.isupper()]
+        if proper:
+            return proper[0]
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Конец улучшения №4
+# ---------------------------------------------------------------------------
 
 
 async def fetch_weather_for_query(raw_city: str) -> str | None:
@@ -302,30 +445,6 @@ async def fetch_weather_for_query(raw_city: str) -> str | None:
         weather = await fetch_weather_by_city(candidate)
         if weather:
             return weather
-    return None
-
-
-def extract_city_from_weather_query(text: str) -> str | None:
-    """Вытаскивает название города из вопроса о погоде."""
-    clean = re.sub(r"[?!.,;:()\"«»]", " ", text.strip())
-    
-    match = re.search(
-        r"погод[аеуы]\s+(?:в|во|для|по)\s+([А-Яа-яA-Za-z\-]+(?:\s+[А-Яа-яA-Za-z\-]+)?)",
-        clean,
-        re.IGNORECASE,
-    )
-    if not match:
-        match = re.search(
-            r"погод[аеуы]\s+([А-Яа-яA-Za-z\-]+(?:\s+[А-Яа-яA-Za-z\-]+)?)",
-            clean,
-            re.IGNORECASE,
-        )
-        
-    if match:
-        candidate = match.group(1).strip()
-        stop_words = {"сейчас", "сегодня", "завтра", "утром", "вечером", "ночью", "городе", "этом", "какая", "какой"}
-        if candidate.lower() not in stop_words:
-            return candidate
     return None
 
 
@@ -797,9 +916,10 @@ async def handle_message(message: types.Message):
     extra_context = ""
 
     # 1. Проверяем, не спрашивает ли пользователь погоду
-    if "погод" in text_lower:
+    if "погод" in text_lower or "weather" in text_lower:
         city_name = extract_city_from_weather_query(text_stripped)
         if city_name:
+            log.info(f"Распознан город для погоды: {city_name!r} (из запроса: {text_stripped!r})")
             live_weather = await fetch_weather_for_query(city_name)
             if live_weather:
                 extra_context = f"\n[Актуальная сводка погоды для ответа пользователю:\n{live_weather}]"
